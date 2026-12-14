@@ -1,0 +1,949 @@
+import { FIREBASE_CONFIG } from './firebase-config.js';
+
+const APP_VERSION = 1;
+const FB = 'https://www.gstatic.com/firebasejs/10.14.1/';
+const G = 'https://generativelanguage.googleapis.com';
+const DEFAULT_MODEL = 'gemini-flash-latest';
+
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const ymd = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const today = () => ymd(new Date());
+const newId = (date) => `${date}-${Math.random().toString(36).slice(2, 8)}`;
+const parseDate = (s) => { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d); };
+const fmtDate = (s) => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s || '')) return s || '';
+  const d = parseDate(s);
+  return `${d.getFullYear()}년 ${d.getMonth() + 1}월 ${d.getDate()}일 (${'일월화수목금토'[d.getDay()]})`;
+};
+const byDateDesc = (a, b) => (b.date || '').localeCompare(a.date || '') || (b.updatedAt || 0) - (a.updatedAt || 0);
+
+const S = {
+  tab: 'minutes',
+  view: { name: 'list' },
+  minutes: [],
+  bulletins: [],
+  q: '',
+  cloud: !!FIREBASE_CONFIG,
+  user: null,
+  space: localStorage.getItem('seogi.space') || '',
+};
+const canEdit = () => !S.cloud || !!S.user;
+const isEditing = () => ['edit', 'rec'].includes(S.view.name) || (S.view.name === 'bedit' && canEdit());
+
+function toast(msg, ms = 2600) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.classList.add('on');
+  clearTimeout(toast.t);
+  toast.t = setTimeout(() => t.classList.remove('on'), ms);
+}
+
+/* ───────── 저장소: 이 기기(IndexedDB) 또는 클라우드(Firestore) ───────── */
+
+function idb() {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open('seogi', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('docs', { keyPath: 'key' });
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+}
+async function idbRun(mode, fn) {
+  const db = await idb();
+  return new Promise((res, rej) => {
+    const q = fn(db.transaction('docs', mode).objectStore('docs'));
+    q.onsuccess = () => res(q.result);
+    q.onerror = () => rej(q.error);
+  });
+}
+const idbAll = () => idbRun('readonly', (s) => s.getAll());
+
+async function loadLocal() {
+  const rows = window.__seogiTestRows || await idbAll(); // 화면 확인용 자료가 있으면 그것을 쓴다
+  S.minutes = rows.filter((r) => r.kind === 'minutes');
+  S.bulletins = rows.filter((r) => r.kind === 'bulletins');
+}
+
+let fb = null;
+let unsub = [];
+
+async function initCloud() {
+  const [a, f, u] = await Promise.all([import(FB + 'firebase-app.js'), import(FB + 'firebase-firestore.js'), import(FB + 'firebase-auth.js')]);
+  const app = a.initializeApp(FIREBASE_CONFIG);
+  let db;
+  try {
+    db = f.initializeFirestore(app, { localCache: f.persistentLocalCache({ tabManager: f.persistentMultipleTabManager() }) });
+  } catch {
+    db = f.getFirestore(app);
+  }
+  fb = { f, u, db, auth: u.getAuth(app) };
+  u.onAuthStateChanged(fb.auth, (user) => { S.user = user; refresh(); });
+  subscribe();
+}
+
+function subscribe() {
+  unsub.forEach((x) => x());
+  unsub = [];
+  S.minutes = [];
+  S.bulletins = [];
+  if (!fb || !S.space) return refresh();
+  for (const kind of ['minutes', 'bulletins']) {
+    unsub.push(fb.f.onSnapshot(
+      fb.f.collection(fb.db, 'spaces', S.space, kind),
+      (snap) => { S[kind] = snap.docs.map((d) => ({ ...d.data(), id: d.id })); refresh(); },
+      (err) => toast('불러오지 못했습니다: ' + err.message, 5000),
+    ));
+  }
+}
+
+async function saveDoc(kind, doc) {
+  doc.updatedAt = Date.now();
+  if (S.cloud) {
+    if (!S.space) throw new Error('설정에서 열람 코드를 먼저 만들어 주세요');
+    const { id, key, kind: _k, ...data } = doc;
+    await fb.f.setDoc(fb.f.doc(fb.db, 'spaces', S.space, kind, id), data);
+  } else {
+    await idbRun('readwrite', (s) => s.put({ ...doc, kind, key: `${kind}:${doc.id}` }));
+    await loadLocal();
+  }
+}
+
+async function removeDoc(kind, id) {
+  if (S.cloud) await fb.f.deleteDoc(fb.f.doc(fb.db, 'spaces', S.space, kind, id));
+  else { await idbRun('readwrite', (s) => s.delete(`${kind}:${id}`)); await loadLocal(); }
+}
+
+/* ───────── 검색 ───────── */
+
+const terms = () => S.q.toLowerCase().split(/\s+/).filter(Boolean);
+
+function hl(text, ts = terms()) {
+  if (!ts.length) return esc(text);
+  const re = new RegExp('(' + ts.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|') + ')', 'gi');
+  return String(text ?? '').split(re).map((p, i) => (i % 2 ? `<mark>${esc(p)}</mark>` : esc(p))).join('');
+}
+
+function snippet(text, i) {
+  const from = Math.max(0, i - 30);
+  const to = Math.min(text.length, i + 70);
+  return (from > 0 ? '…' : '') + text.slice(from, to).replace(/#+ /g, '').replace(/\s+/g, ' ') + (to < text.length ? '…' : '');
+}
+
+const mFields = (m) => [['제목', m.title], ['키워드', (m.keywords || []).join(', ')], ['참석', m.attendees], ['요약', m.summary], ['회의록', m.body], ['녹취', m.transcript]];
+
+function searchMinutes() {
+  const ts = terms();
+  const list = [...S.minutes].sort(byDateDesc);
+  if (!ts.length) return list.map((m) => ({ m, hits: [] }));
+  const out = [];
+  for (const m of list) {
+    const fields = mFields(m).filter((f) => f[1]);
+    const all = fields.map((f) => f[1]).join('\n').toLowerCase();
+    if (!ts.every((t) => all.includes(t))) continue;
+    const hits = [];
+    for (const [label, text] of fields) {
+      if (label === '제목' || label === '키워드') continue;
+      const low = text.toLowerCase();
+      const i = Math.min(...ts.map((t) => low.indexOf(t)).filter((x) => x >= 0));
+      if (Number.isFinite(i)) hits.push({ label, snip: snippet(text, i) });
+    }
+    out.push({ m, hits: hits.slice(0, 3) });
+  }
+  return out;
+}
+
+function topKeywords() {
+  const n = new Map();
+  for (const m of S.minutes) for (const k of m.keywords || []) n.set(k, (n.get(k) || 0) + 1);
+  return [...n.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'ko')).slice(0, 16).map((e) => e[0]);
+}
+
+/* ───────── 회의록 화면 ───────── */
+
+function needSpaceHtml() {
+  return `<div class="empty">열람 코드가 필요합니다.<br>서기에게 받은 링크로 접속하거나, <b>설정</b>에서 코드를 입력해 주세요.</div>`;
+}
+
+function minutesListHtml() {
+  if (S.cloud && !S.space) return needSpaceHtml();
+  return `
+    <div class="searchbar"><input id="q" type="search" placeholder="회의 내용 · 키워드 검색" value="${esc(S.q)}" autocomplete="off"></div>
+    <div id="chips" class="chips">${chipsHtml()}</div>
+    ${canEdit() ? `<div class="row">
+      <button class="btn primary" data-act="m-rec">녹음으로 작성</button>
+      <button class="btn" data-act="m-new">직접 작성</button>
+    </div>` : ''}
+    <div id="mlist">${resultsHtml()}</div>`;
+}
+
+function chipsHtml() {
+  return topKeywords().map((k) => `<button class="chip${S.q === k ? ' on' : ''}" data-act="chip" data-arg="${esc(k)}">${esc(k)}</button>`).join('');
+}
+
+function resultsHtml() {
+  const res = searchMinutes();
+  if (!S.minutes.length) return `<div class="empty">아직 회의록이 없습니다.${canEdit() ? '<br>녹음 파일을 올리면 자동으로 작성됩니다.' : ''}</div>`;
+  if (!res.length) return `<div class="empty">‘${esc(S.q)}’ 검색 결과가 없습니다.</div>`;
+  let html = S.q.trim() ? `<div class="count">${res.length}건</div>` : '';
+  let month = '';
+  for (const { m, hits } of res) {
+    const mo = (m.date || '').slice(0, 7);
+    if (mo !== month) {
+      month = mo;
+      const [y, mm] = mo.split('-');
+      html += `<h2 class="month">${y}년 ${Number(mm)}월</h2>`;
+    }
+    html += `<button class="card" data-act="m-open" data-arg="${esc(m.id)}">
+      <div class="card-date">${esc(fmtDate(m.date))}</div>
+      <div class="card-title">${hl(m.title || '제목 없음')}</div>
+      ${hits.length
+        ? hits.map((h) => `<div class="snip"><span class="tag">${h.label}</span>${hl(h.snip)}</div>`).join('')
+        : `<div class="snip">${esc((m.summary || '').slice(0, 90))}</div>`}
+      <div class="kw">${(m.keywords || []).slice(0, 6).map((k) => `<span>${hl(k)}</span>`).join('')}</div>
+    </button>`;
+  }
+  return html;
+}
+
+function bodyHtml(text) {
+  return String(text || '').split('\n').map((l) => {
+    const t = l.trim();
+    if (!t) return '';
+    if (/^#{1,3} /.test(t)) return `<h3>${hl(t.replace(/^#+ /, ''))}</h3>`;
+    if (/^[-•*] /.test(t)) return `<div class="bul">${hl(t.slice(2))}</div>`;
+    return `<p>${hl(t)}</p>`;
+  }).join('');
+}
+
+function minutesDetailHtml(m) {
+  if (!m) return `<div class="empty">회의록을 찾을 수 없습니다.</div><button class="btn" data-act="back">목록</button>`;
+  const ts = terms();
+  const inTranscript = ts.length && ts.some((t) => (m.transcript || '').toLowerCase().includes(t));
+  return `
+    <div class="row no-print">
+      <button class="btn" data-act="back">‹ 목록</button>
+      <span class="grow"></span>
+      <button class="btn" data-act="m-copy" data-arg="${esc(m.id)}">복사</button>
+      <button class="btn" data-act="print">출력</button>
+      ${canEdit() ? `<button class="btn" data-act="m-edit" data-arg="${esc(m.id)}">수정</button>
+      <button class="btn danger" data-act="m-del" data-arg="${esc(m.id)}">삭제</button>` : ''}
+    </div>
+    <article class="doc">
+      <div class="card-date">${esc(fmtDate(m.date))}</div>
+      <h2>${hl(m.title || '제목 없음')}</h2>
+      ${m.attendees ? `<div class="meta"><b>참석</b> ${hl(m.attendees)}</div>` : ''}
+      ${(m.keywords || []).length ? `<div class="kw">${m.keywords.map((k) => `<span>${hl(k)}</span>`).join('')}</div>` : ''}
+      ${m.summary ? `<div class="summary">${hl(m.summary)}</div>` : ''}
+      <div class="body">${bodyHtml(m.body)}</div>
+      ${m.transcript ? `<details class="transcript no-print"${inTranscript ? ' open' : ''}><summary>녹취 전문 보기</summary><div class="pre">${hl(m.transcript)}</div></details>` : ''}
+    </article>`;
+}
+
+function minutesEditHtml(d) {
+  return `
+    <h2 class="vt">${d.id ? '회의록 수정' : '회의록 작성'}</h2>
+    ${d.note ? `<div class="notice">${esc(d.note)}</div>` : ''}
+    <label>회의 날짜<input id="f-date" type="date" value="${esc(d.date || today())}"></label>
+    <label>제목<input id="f-title" type="text" value="${esc(d.title || '')}" placeholder="예: 1월 임원회의"></label>
+    <label>참석자<input id="f-att" type="text" value="${esc(d.attendees || '')}" placeholder="예: 목사님, 회장, 부회장, 서기"></label>
+    <label>키워드 (쉼표로 구분)<input id="f-kw" type="text" value="${esc((d.keywords || []).join(', '))}" placeholder="예: 수련회, 예산, 새가족"></label>
+    <label>요약<textarea id="f-sum" rows="3">${esc(d.summary || '')}</textarea></label>
+    <label>회의록 본문 <small>‘## ’로 시작하면 소제목, ‘- ’로 시작하면 항목</small><textarea id="f-body" rows="16">${esc(d.body || '')}</textarea></label>
+    <label>녹취 전문 <small>검색에 함께 쓰입니다</small><textarea id="f-tr" rows="6">${esc(d.transcript || '')}</textarea></label>
+    <div class="row sticky">
+      <button class="btn" data-act="m-cancel">취소</button>
+      <button class="btn primary grow" data-act="m-save">저장</button>
+    </div>`;
+}
+
+function recHtml() {
+  const hasKey = !!localStorage.getItem('seogi.gkey');
+  return `
+    <h2 class="vt">녹음으로 회의록 작성</h2>
+    ${hasKey ? '' : `<div class="notice">먼저 <b>설정</b>에서 Gemini API 키를 입력해 주세요.</div>`}
+    <label>녹음 파일<input id="r-file" type="file" accept="audio/*,video/mp4,.m4a,.mp3,.wav,.aac,.ogg,.flac"></label>
+    <label>회의 날짜<input id="r-date" type="date" value="${today()}"></label>
+    <label>참고 정보 <small>참석자 이름, 자주 나오는 고유명사를 적어 두면 더 정확합니다</small>
+      <textarea id="r-hint" rows="3" placeholder="예: 참석 - 김○○ 목사님, 이○○ 회장, 박○○ 서기 / 겨울수련회, 새가족반">${esc(localStorage.getItem('seogi.hint') || '')}</textarea></label>
+    <div id="r-prog" class="prog"></div>
+    <div class="row">
+      <button class="btn" data-act="m-cancel">취소</button>
+      <button class="btn primary grow" data-act="rec-start" ${hasKey ? '' : 'disabled'}>회의록 만들기</button>
+    </div>
+    <p class="help">녹음 파일은 인식에만 쓰이고 저장되지 않습니다. 1시간 분량은 몇 분 걸릴 수 있으니 화면을 켜 둔 채 기다려 주세요.</p>`;
+}
+
+/* ───────── Gemini: 녹음 → 녹취 → 회의록 ───────── */
+
+async function gErr(r) {
+  let msg = '';
+  try { msg = (await r.json()).error?.message || ''; } catch { /* 본문 없음 */ }
+  if (r.status === 429) return '무료 사용 한도를 넘었습니다. 잠시 뒤 다시 시도해 주세요. ' + msg;
+  if (r.status === 400 && /API key/i.test(msg)) return 'API 키가 올바르지 않습니다.';
+  return `AI 요청 실패 (${r.status}) ${msg}`;
+}
+
+function audioMime(file) {
+  const ext = file.name.split('.').pop().toLowerCase();
+  const map = { m4a: 'audio/mp4', mp4: 'video/mp4', mp3: 'audio/mp3', wav: 'audio/wav', aac: 'audio/aac', ogg: 'audio/ogg', flac: 'audio/flac', aiff: 'audio/aiff', webm: 'audio/webm', '3gp': 'video/3gpp', amr: 'audio/amr' };
+  return map[ext] || file.type || 'audio/mp3';
+}
+
+async function gUpload(file, key, onProg) {
+  const start = await fetch(`${G}/upload/v1beta/files`, {
+    method: 'POST',
+    headers: {
+      'x-goog-api-key': key,
+      'X-Goog-Upload-Protocol': 'resumable',
+      'X-Goog-Upload-Command': 'start',
+      'X-Goog-Upload-Header-Content-Length': String(file.size),
+      'X-Goog-Upload-Header-Content-Type': audioMime(file),
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ file: { display_name: 'meeting-audio' } }),
+  });
+  if (!start.ok) throw new Error(await gErr(start));
+  const url = start.headers.get('x-goog-upload-url');
+  if (!url) throw new Error('업로드 주소를 받지 못했습니다.');
+  const info = await new Promise((res, rej) => {
+    const x = new XMLHttpRequest();
+    x.open('POST', url);
+    x.setRequestHeader('X-Goog-Upload-Offset', '0');
+    x.setRequestHeader('X-Goog-Upload-Command', 'upload, finalize');
+    x.upload.onprogress = (e) => e.lengthComputable && onProg(e.loaded / e.total);
+    x.onload = () => {
+      if (x.status >= 300) return rej(new Error(`업로드 실패 (${x.status})`));
+      try { res(JSON.parse(x.responseText)); } catch { rej(new Error('업로드 응답을 읽지 못했습니다.')); }
+    };
+    x.onerror = () => rej(new Error('업로드 중 연결이 끊겼습니다.'));
+    x.send(file);
+  });
+  let f = info.file;
+  while (f.state === 'PROCESSING') {
+    await sleep(3000);
+    const r = await fetch(`${G}/v1beta/${f.name}`, { headers: { 'x-goog-api-key': key } });
+    if (!r.ok) throw new Error(await gErr(r));
+    f = await r.json();
+  }
+  if (f.state && f.state !== 'ACTIVE') throw new Error('녹음 파일을 처리하지 못했습니다. 다른 형식(mp3, m4a)으로 시도해 주세요.');
+  return f;
+}
+
+async function gGen(key, model, parts, cfg) {
+  const r = await fetch(`${G}/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+    method: 'POST',
+    headers: { 'x-goog-api-key': key, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig: cfg }),
+  });
+  if (!r.ok) throw new Error(await gErr(r));
+  const c = (await r.json()).candidates?.[0];
+  const text = (c?.content?.parts || []).filter((p) => !p.thought).map((p) => p.text || '').join('');
+  if (!text) throw new Error('AI 응답이 비어 있습니다.' + (c?.finishReason ? ` (${c.finishReason})` : ''));
+  return { text, truncated: c.finishReason === 'MAX_TOKENS' };
+}
+
+const TRANSCRIBE_PROMPT = (hint) => `이 녹음은 교회 청년부 임원회의(목사님과 임원진)입니다. 한국어로 처음부터 끝까지 빠짐없이 받아 적어 주세요.
+
+규칙:
+- 말한 사람이 바뀌면 줄을 바꾸고 "이름: " 또는 "화자1: "처럼 앞에 표시합니다. 이름을 알 수 있으면 이름을 씁니다.
+- 대략 1~2분마다 줄 앞에 [분:초] 시간을 붙입니다.
+- "어", "음" 같은 군말은 빼되, 내용은 줄이거나 요약하지 않습니다.
+- 받아 적은 내용만 출력합니다. 머리말이나 설명은 쓰지 않습니다.
+${hint ? `\n참고 정보(이름·고유명사 표기에 사용):\n${hint}\n` : ''}`;
+
+const MINUTES_PROMPT = (transcript, date, hint) => `아래는 ${date} 교회 청년부 임원회의의 녹취입니다. 이 내용으로 회의록을 작성해 주세요.
+
+작성 규칙:
+- 녹취에 실제로 나온 내용만 씁니다. 없는 내용을 지어내지 않습니다.
+- title: 회의 성격이 드러나는 짧은 제목 (예: "1월 정기 임원회의")
+- attendees: 녹취에서 확인되는 참석자를 쉼표로 나열. 알 수 없으면 빈 문자열.
+- keywords: 나중에 검색할 때 쓸 핵심 키워드 5~12개 (행사명, 안건, 사람 이름, 부서, 날짜가 걸린 일 등). 짧은 명사로.
+- summary: 회의 전체를 2~3문장으로 요약.
+- body: 회의록 본문. 아래 형식의 일반 텍스트로 씁니다.
+  "## 안건 1. 제목" 줄 다음에 "- 논의: ...", "- 결정: ..." 항목을 적습니다. 안건마다 반복합니다.
+  마지막에 "## 할 일" 아래 "- 담당자: 할 일 (기한)" 형식으로, 이어서 "## 다음 회의"와 "## 기도제목"이 나왔으면 적습니다. 나오지 않은 항목은 생략합니다.
+${hint ? `\n참고 정보:\n${hint}\n` : ''}
+녹취:
+${transcript}`;
+
+const MINUTES_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    title: { type: 'STRING' },
+    attendees: { type: 'STRING' },
+    keywords: { type: 'ARRAY', items: { type: 'STRING' } },
+    summary: { type: 'STRING' },
+    body: { type: 'STRING' },
+  },
+  required: ['title', 'attendees', 'keywords', 'summary', 'body'],
+};
+
+async function makeMinutes() {
+  const file = $('#r-file').files[0];
+  const date = $('#r-date').value || today();
+  const hint = $('#r-hint').value.trim();
+  const key = localStorage.getItem('seogi.gkey');
+  const model = localStorage.getItem('seogi.gmodel') || DEFAULT_MODEL;
+  if (!file) return toast('녹음 파일을 선택해 주세요');
+  localStorage.setItem('seogi.hint', hint);
+  const prog = $('#r-prog');
+  const step = (msg) => { if (prog.isConnected) prog.innerHTML = `<div class="spin"></div><span>${esc(msg)}</span>`; };
+  const btn = $('[data-act="rec-start"]');
+  btn.disabled = true;
+  let lock = null;
+  let uploaded = null;
+  try {
+    lock = await navigator.wakeLock?.request('screen').catch(() => null);
+    step('1/3 녹음 파일 올리는 중…');
+    uploaded = await gUpload(file, key, (p) => step(`1/3 녹음 파일 올리는 중… ${Math.round(p * 100)}%`));
+    step('2/3 음성을 글로 옮기는 중… (가장 오래 걸립니다)');
+    const tr = await gGen(key, model, [{ file_data: { mime_type: uploaded.mimeType || audioMime(file), file_uri: uploaded.uri } }, { text: TRANSCRIBE_PROMPT(hint) }], { temperature: 0.1, maxOutputTokens: 65536 });
+    step('3/3 회의록으로 정리하는 중…');
+    const mi = await gGen(key, model, [{ text: MINUTES_PROMPT(tr.text, fmtDate(date), hint) }], { temperature: 0.2, maxOutputTokens: 16384, responseMimeType: 'application/json', responseSchema: MINUTES_SCHEMA });
+    let j;
+    try { j = JSON.parse(mi.text); } catch { j = { title: '', attendees: '', keywords: [], summary: '', body: mi.text }; }
+    S.view = {
+      name: 'edit',
+      doc: {
+        date, title: j.title, attendees: j.attendees, keywords: j.keywords || [], summary: j.summary, body: j.body, transcript: tr.text.trim(),
+        note: (tr.truncated ? '녹음이 길어 녹취 뒷부분이 잘렸을 수 있습니다. ' : '') + 'AI가 작성한 초안입니다. 이름과 결정 사항을 확인하고 저장해 주세요.',
+      },
+    };
+    render();
+    window.scrollTo(0, 0);
+  } catch (e) {
+    if (prog.isConnected) prog.innerHTML = `<div class="err">${esc(e.message)}</div>`;
+    if (btn.isConnected) btn.disabled = false;
+  } finally {
+    lock?.release?.();
+    if (uploaded?.name) fetch(`${G}/v1beta/${uploaded.name}`, { method: 'DELETE', headers: { 'x-goog-api-key': key } }).catch(() => {});
+  }
+}
+
+/* ───────── 주보 (다드림 청년부 양식: 가로 A4 두 면) ───────── */
+
+const B_BLANK = () => ({
+  org: '다드림 청년부',
+  cellTitle: '말씀 제목\n본문',
+  cell: [{ h: '1. 마음 열기 (나눔)', t: '' }, { h: '2. 적용하기 (나눔)', t: '' }, { h: '3. 기도하기', t: '' }],
+  coverSub: '다드림 예배',
+  series: 'Begin Again',
+  verse: '',
+  qr: [{ label: '청년부 홈페이지', img: '' }, { label: '인스타그램', img: '' }, { label: '유튜브', img: '' }],
+  contacts: '',
+  place: '',
+  order: [['예배 전 기도', ''], ['찬   양', ''], ['대표기도', ''], ['말   씀', ''], ['결   단', '다 같 이'], ['헌   금', ''], ['축   도', '']].map(([label, who]) => ({ label, mid: '', who, whoSub: '' })),
+  dutyHead: ['기도인도', '대표기도', '헌금위원', '주차위원', '청소 담당'],
+  duty: [{ date: '', cells: ['', '', '', '', ''], merged: false }, { date: '', cells: ['', '', '', '', ''], merged: false }],
+  timeLine: '예배시간: 주일 오후 4시 30분',
+  noticeIntro: '다드림 예배에 나오신 여러분, 주님의 이름으로 사랑하고 축복합니다. ☺',
+  notices: [{ h: '1. ', t: '' }],
+  attend: '※ 재적   명 / 출석   명 (새가족   명)',
+  newcomers: [['', '']],
+  cellup: [''],
+});
+const B_NEW_ITEM = {
+  cell: () => ({ h: '', t: '' }),
+  order: () => ({ label: '', mid: '', who: '', whoSub: '' }),
+  duty: () => ({ date: '', cells: ['', '', '', '', ''], merged: false }),
+  notices: () => ({ h: '', t: '' }),
+  newcomers: () => ['', ''],
+  cellup: () => '',
+};
+const normB = (b) => ({ ...B_BLANK(), ...b });
+const fmtDot = (s) => (s || '').replace(/-/g, '.');
+const getPath = (o, path) => path.split('.').reduce((x, k) => x?.[k], o);
+function setPath(o, path, v) {
+  const ks = path.split('.');
+  const last = ks.pop();
+  const t = ks.reduce((x, k) => x?.[k], o);
+  if (t) t[last] = v;
+}
+
+function nextSunday() {
+  const d = new Date();
+  d.setDate(d.getDate() + ((7 - d.getDay()) % 7));
+  return ymd(d);
+}
+
+function bulletinListHtml() {
+  if (S.cloud && !S.space) return needSpaceHtml();
+  const list = [...S.bulletins].sort(byDateDesc);
+  return `
+    ${canEdit() ? `<div class="row"><button class="btn primary" data-act="b-new">새 주보 만들기</button></div>` : ''}
+    ${list.length ? '' : `<div class="empty">아직 주보가 없습니다.</div>`}
+    ${list.map((b) => `<button class="card" data-act="b-open" data-arg="${esc(b.id)}">
+      <div class="card-date">${esc(fmtDate(b.date))}</div>
+      <div class="card-title">${esc((b.cellTitle || '주보').split('\n')[0])}</div>
+      <div class="snip">${esc(b.series || '')}</div>
+    </button>`).join('')}`;
+}
+
+function bulletinPageHtml(b, edit) {
+  const ce = edit ? ' contenteditable="plaintext-only" spellcheck="false"' : '';
+  const F = (path, cls = '', tag = 'div') => {
+    const v = String(getPath(b, path) ?? '');
+    return `<${tag} class="bf ${cls}${v.trim() ? '' : ' is-empty'}" data-p="${path}"${ce}>${esc(v)}</${tag}>`;
+  };
+  const rm = (path) => (edit ? `<button class="b-tool rm" data-act="b-rm" data-arg="${path}" title="삭제">×</button>` : '');
+  const add = (list, label) => (edit ? `<button class="b-tool add" data-act="b-add" data-arg="${list}">+ ${label}</button>` : '');
+  const head = `<div class="p-head">${F('org', '', 'span')}<span class="b-datetxt">${esc(fmtDot(b.date))}</span></div>`;
+
+  const cell = `<section class="panel p-cell">
+    ${head}
+    <h2 class="star-title"><span class="star">✦</span>셀모임 나눔</h2>
+    ${F('cellTitle', 'cell-title')}
+    ${b.cell.map((c, i) => `<div class="cell-sec has-rm">${F(`cell.${i}.h`, 'cell-h')}${F(`cell.${i}.t`, 'cell-t')}${rm(`cell.${i}`)}</div>`).join('')}
+    ${add('cell', '나눔 항목')}
+  </section>`;
+
+  const cover = `<section class="panel p-cover">
+    ${head}
+    <img class="cover-art" src="cover-art.svg" alt="">
+    <div class="cover-brand">DADREAM</div>
+    ${F('coverSub', 'cover-sub')}
+    ${F('series', 'cover-series')}
+    ${F('verse', 'cover-verse')}
+    <div class="qrs">${b.qr.map((q, i) => `<figure>
+      ${q.img ? `<img src="${esc(q.img)}" alt=""${edit ? ` data-act="b-qr" data-arg="${i}" title="눌러서 바꾸기"` : ''}>` : edit ? `<button class="qr-empty" data-act="b-qr" data-arg="${i}">QR 이미지<br>넣기</button>` : '<div class="qr-none"></div>'}
+      ${F(`qr.${i}.label`, 'qr-label', 'figcaption')}
+    </figure>`).join('')}</div>
+    <div class="cover-foot">${F('contacts', 'cover-contacts')}${F('place', 'cover-place')}</div>
+  </section>`;
+
+  const order = `<section class="panel p-order">
+    ${head}
+    <h2 class="dot-title center">● 예배순서</h2>
+    <div class="order">
+      ${b.order.map((r, i) => `<div class="o-row has-rm">
+        ${F(`order.${i}.label`, 'o-label')}
+        <div class="o-line"><i></i>${F(`order.${i}.mid`, 'o-mid opt')}<i></i></div>
+        <div class="o-whobox">${F(`order.${i}.who`, 'o-who')}${F(`order.${i}.whoSub`, 'o-sub opt')}</div>
+        ${rm(`order.${i}`)}
+      </div>`).join('')}
+      ${add('order', '순서')}
+    </div>
+    <div class="duty-block">
+      <h2 class="dot-title center">● 예배위원</h2>
+      <table class="duty">
+        <thead><tr><th></th>${b.dutyHead.map((_, i) => `<th>${F(`dutyHead.${i}`)}</th>`).join('')}</tr></thead>
+        <tbody>${b.duty.map((r, i) => `<tr class="has-rm">
+          <td class="d-date">${F(`duty.${i}.date`)}</td>
+          ${r.merged ? `<td colspan="5" class="merged">${F(`duty.${i}.cells.0`)}</td>` : r.cells.map((_, j) => `<td>${F(`duty.${i}.cells.${j}`)}</td>`).join('')}
+          ${edit ? `<td class="tool"><button class="b-tool" data-act="b-merge" data-arg="${i}" title="칸 합치기/나누기">⇔</button>${rm(`duty.${i}`)}</td>` : ''}
+        </tr>`).join('')}</tbody>
+      </table>
+      ${add('duty', '주차')}
+    </div>
+  </section>`;
+
+  const notice = `<section class="panel p-notice">
+    <div class="p-head right">${F('timeLine', '', 'span')}</div>
+    <h2 class="dot-title">● 광고</h2>
+    ${F('noticeIntro', 'n-intro')}
+    ${b.notices.map((n, i) => `<div class="n-item has-rm">${F(`notices.${i}.h`, 'n-h')}${F(`notices.${i}.t`, 'n-t')}${rm(`notices.${i}`)}</div>`).join('')}
+    ${add('notices', '광고')}
+    <div class="attend-block">
+      <h2 class="dot-title">● 출석</h2>
+      ${F('attend', 'attend-line')}
+      <div class="two">
+        <div>
+          <div class="mini-h">새가족</div>
+          ${b.newcomers.map((_, i) => `<div class="mini-row split has-rm">${F(`newcomers.${i}.0`)}${F(`newcomers.${i}.1`)}${rm(`newcomers.${i}`)}</div>`).join('')}
+          ${add('newcomers', '새가족')}
+        </div>
+        <div>
+          <div class="mini-h">셀 등반</div>
+          ${b.cellup.map((_, i) => `<div class="mini-row has-rm">${F(`cellup.${i}`)}${rm(`cellup.${i}`)}</div>`).join('')}
+          ${add('cellup', '셀 등반')}
+        </div>
+      </div>
+    </div>
+  </section>`;
+
+  return `<div class="sheet s-out">${cell}${cover}</div><div class="sheet s-in">${order}${notice}</div>`;
+}
+
+function bulletinEditHtml(b) {
+  const edit = canEdit();
+  return `
+    <div class="row no-print wrap">
+      <button class="btn" data-act="back">‹ 목록</button>
+      ${edit ? `<input id="b-date" type="date" value="${esc(b.date)}">` : ''}
+      <span class="grow"></span>
+      <button class="btn" data-act="b-png">이미지 저장</button>
+      <button class="btn" data-act="print">출력</button>
+      ${edit ? `${b.saved ? `<button class="btn danger" data-act="b-del">삭제</button>` : ''}
+      <button class="btn primary" data-act="b-save">저장</button>` : ''}
+    </div>
+    ${edit ? `<p class="help no-print">글자를 눌러 바로 고칩니다. 내용이 칸을 넘치면 아래가 잘려 보이니 분량을 맞춰 주세요.</p>
+    <input id="b-qrfile" type="file" accept="image/*" hidden>` : ''}
+    <div class="pagewrap${edit ? ' editing' : ''}" id="pagewrap">${bulletinPageHtml(b, edit)}</div>`;
+}
+
+// 화면에 적힌 내용을 주보 자료로 옮긴다.
+function readBulletin() {
+  const b = S.view.doc;
+  b.date = $('#b-date')?.value || b.date;
+  for (const el of $$('#pagewrap [data-p][contenteditable]')) setPath(b, el.dataset.p, el.innerText.replace(/ /g, ' ').replace(/\n+$/, ''));
+  return b;
+}
+
+function rerenderPage(edit = canEdit()) {
+  const y = window.scrollY;
+  $('#pagewrap').innerHTML = bulletinPageHtml(S.view.doc, edit);
+  window.scrollTo(0, y);
+}
+
+// 넓은 화면은 인쇄 모양(가로 두 쪽) 그대로, 좁은 화면은 쪽을 세로로 쌓아 크게 보여 준다.
+function fitPage() {
+  const w = $('#pagewrap');
+  if (!w) return;
+  const narrow = window.innerWidth < 1000;
+  w.classList.toggle('narrow', narrow);
+  w.style.zoom = narrow ? Math.min(1.2, (window.innerWidth - 20) / 561) : Math.min(1, (Math.min(window.innerWidth, 1180) - 24) / 1123);
+}
+
+async function qrPicked(file) {
+  const img = new Image();
+  img.src = URL.createObjectURL(file);
+  await img.decode();
+  const n = Math.min(360, Math.max(img.width, img.height));
+  const c = document.createElement('canvas');
+  c.width = Math.round(img.width * n / Math.max(img.width, img.height));
+  c.height = Math.round(img.height * n / Math.max(img.width, img.height));
+  const g = c.getContext('2d');
+  g.imageSmoothingEnabled = false;
+  g.drawImage(img, 0, 0, c.width, c.height);
+  URL.revokeObjectURL(img.src);
+  readBulletin().qr[qrPicked.i].img = c.toDataURL('image/png');
+  rerenderPage();
+}
+
+async function bulletinPng() {
+  if (!window.html2canvas) return toast('이미지 기능을 불러오지 못했습니다');
+  const b = canEdit() ? readBulletin() : S.view.doc;
+  toast('이미지를 만드는 중…', 8000);
+  const box = document.createElement('div');
+  box.className = 'pagewrap export';
+  box.innerHTML = bulletinPageHtml(b, false);
+  document.body.append(box);
+  try {
+    await document.fonts?.ready;
+    await Promise.all($$('img', box).map((i) => i.decode?.().catch(() => {})));
+    await sleep(300);
+    await document.fonts?.ready;
+    const files = [];
+    for (const [i, sheet] of $$('.sheet', box).entries()) {
+      const canvas = await window.html2canvas(sheet, { scale: 2, backgroundColor: '#ffffff', logging: false });
+      const blob = await new Promise((r) => canvas.toBlob(r, 'image/png'));
+      files.push(new File([blob], `주보_${b.date}_${i ? '2_안쪽면' : '1_바깥면'}.png`, { type: 'image/png' }));
+    }
+    if (/iPhone|iPad|Android/i.test(navigator.userAgent) && navigator.canShare?.({ files })) {
+      await navigator.share({ files }).catch(() => {});
+    } else {
+      for (const f of files) {
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(f);
+        a.download = f.name;
+        a.click();
+        await sleep(400);
+      }
+      toast('이미지 2장을 저장했습니다');
+    }
+  } catch (e) {
+    toast('이미지 저장 실패: ' + e.message, 5000);
+  } finally {
+    box.remove();
+  }
+}
+
+/* ───────── 설정 ───────── */
+
+function settingsHtml() {
+  const link = S.space ? `${location.origin}${location.pathname}?s=${S.space}` : '';
+  return `
+    ${S.cloud ? `
+    <section class="set">
+      <h3>서기 로그인</h3>
+      ${S.user
+        ? `<p>${esc(S.user.email)} 로 로그인됨 — 작성·수정할 수 있습니다.</p><button class="btn" data-act="logout">로그아웃</button>`
+        : `<p class="help">회의록과 주보를 작성·수정하려면 로그인합니다. 열람만 하실 분은 로그인하지 않아도 됩니다.</p>
+           <label>이메일<input id="s-email" type="email" autocomplete="username"></label>
+           <label>비밀번호<input id="s-pw" type="password" autocomplete="current-password"></label>
+           <button class="btn primary" data-act="login">로그인</button>`}
+    </section>
+    <section class="set">
+      <h3>열람 코드</h3>
+      <p class="help">이 코드를 아는 사람만 회의록과 주보를 볼 수 있습니다.</p>
+      <label>코드<input id="s-space" type="text" value="${esc(S.space)}" autocomplete="off"></label>
+      <div class="row wrap">
+        <button class="btn" data-act="space-set">코드 적용</button>
+        ${S.user ? `<button class="btn" data-act="space-new">새 코드 만들기</button>` : ''}
+        ${link ? `<button class="btn" data-act="link-copy" data-arg="${esc(link)}">공유 링크 복사</button>` : ''}
+      </div>
+      ${S.user && S.space ? `<button class="btn" data-act="upload-local">이 기기에 저장했던 자료를 클라우드로 올리기</button>` : ''}
+    </section>` : `
+    <section class="set">
+      <h3>저장 위치</h3>
+      <p>지금은 <b>이 기기에만</b> 저장됩니다. 클라우드 공유는 Firebase 연결 후 켜집니다.</p>
+    </section>`}
+    ${canEdit() ? `
+    <section class="set">
+      <h3>회의록 AI (Gemini)</h3>
+      <p class="help">Google AI Studio(aistudio.google.com)에서 발급한 API 키를 넣습니다. 키는 이 기기에만 저장됩니다.</p>
+      <label>API 키<input id="s-gkey" type="password" value="${esc(localStorage.getItem('seogi.gkey') || '')}" autocomplete="off"></label>
+      <label>모델<input id="s-gmodel" type="text" value="${esc(localStorage.getItem('seogi.gmodel') || DEFAULT_MODEL)}" autocomplete="off"></label>
+      <div class="row"><button class="btn primary" data-act="key-save">저장하고 확인</button></div>
+    </section>
+    <section class="set">
+      <h3>백업</h3>
+      <div class="row wrap">
+        <button class="btn" data-act="export">전체 내보내기</button>
+        <label class="btn filebtn">가져오기<input id="s-import" type="file" accept=".json,application/json" hidden></label>
+      </div>
+    </section>` : ''}
+    <p class="ver">서기노트 v${APP_VERSION}</p>`;
+}
+
+/* ───────── 그리기 ───────── */
+
+function render() {
+  const main = $('#main');
+  $$('.tabs button').forEach((b) => b.classList.toggle('on', b.dataset.arg === S.tab));
+  $('#mode').textContent = !S.cloud ? '이 기기 저장' : S.user ? '서기' : '열람';
+  const v = S.view;
+  let html = '';
+  if (S.tab === 'minutes') {
+    if (v.name === 'detail') html = minutesDetailHtml(S.minutes.find((m) => m.id === v.id));
+    else if (v.name === 'edit') html = minutesEditHtml(v.doc);
+    else if (v.name === 'rec') html = recHtml();
+    else html = minutesListHtml();
+  } else if (S.tab === 'bulletin') {
+    html = v.name === 'bedit' ? bulletinEditHtml(v.doc) : bulletinListHtml();
+  } else {
+    html = settingsHtml();
+  }
+  main.innerHTML = html;
+  main.classList.toggle('wide', v.name === 'bedit');
+  fitPage();
+}
+
+// 자료가 바뀌었을 때: 작성 중인 화면은 건드리지 않고, 검색 중이면 결과만 바꾼다.
+function refresh() {
+  if (isEditing()) return;
+  if (S.tab === 'minutes' && S.view.name === 'list' && $('#mlist')) {
+    $('#mlist').innerHTML = resultsHtml();
+    $('#chips').innerHTML = chipsHtml();
+    $$('.tabs button').forEach((b) => b.classList.toggle('on', b.dataset.arg === S.tab));
+    $('#mode').textContent = !S.cloud ? '이 기기 저장' : S.user ? '서기' : '열람';
+    return;
+  }
+  if (S.tab === 'bulletin' && S.view.name === 'bedit') {
+    const cur = S.bulletins.find((b) => b.id === S.view.doc.id);
+    if (cur) S.view.doc = { ...normB(cur), saved: true };
+  }
+  render();
+}
+
+function go(view) {
+  S.view = view;
+  render();
+  window.scrollTo(0, 0);
+}
+
+function minutesText(m) {
+  return [`${fmtDate(m.date)} ${m.title || ''}`, m.attendees && `참석: ${m.attendees}`, m.summary && `\n[요약]\n${m.summary}`, `\n${(m.body || '').replace(/^#+ /gm, '■ ')}`].filter(Boolean).join('\n');
+}
+
+const ACT = {
+  tab(t) {
+    if (isEditing() && !confirm('작성 중인 내용이 저장되지 않습니다. 이동할까요?')) return;
+    S.tab = t;
+    go({ name: 'list' });
+  },
+  back() {
+    if (S.view.name === 'bedit' && canEdit() && !confirm('저장하지 않은 내용은 사라집니다. 목록으로 갈까요?')) return;
+    go({ name: 'list' });
+  },
+  print() { window.print(); },
+
+  'm-open'(id) { go({ name: 'detail', id }); },
+  'm-new'() { go({ name: 'edit', doc: { date: today(), keywords: [] } }); },
+  'm-rec'() { go({ name: 'rec' }); },
+  'm-edit'(id) { go({ name: 'edit', doc: { ...S.minutes.find((m) => m.id === id) } }); },
+  'm-cancel'() {
+    const id = S.view.doc?.id;
+    go(id ? { name: 'detail', id } : { name: 'list' });
+  },
+  async 'm-save'() {
+    const d = S.view.doc;
+    const doc = {
+      id: d.id || newId($('#f-date').value || today()),
+      date: $('#f-date').value || today(),
+      title: $('#f-title').value.trim(),
+      attendees: $('#f-att').value.trim(),
+      keywords: [...new Set($('#f-kw').value.split(/[,，]/).map((s) => s.trim()).filter(Boolean))],
+      summary: $('#f-sum').value.trim(),
+      body: $('#f-body').value.trim(),
+      transcript: $('#f-tr').value.trim(),
+    };
+    try {
+      await saveDoc('minutes', doc);
+      toast('저장했습니다');
+      go({ name: 'detail', id: doc.id });
+    } catch (e) { toast('저장 실패: ' + e.message, 5000); }
+  },
+  async 'm-del'(id) {
+    if (!confirm('이 회의록을 삭제할까요? 되돌릴 수 없습니다.')) return;
+    try { await removeDoc('minutes', id); go({ name: 'list' }); toast('삭제했습니다'); } catch (e) { toast('삭제 실패: ' + e.message, 5000); }
+  },
+  async 'm-copy'(id) {
+    await navigator.clipboard.writeText(minutesText(S.minutes.find((m) => m.id === id)));
+    toast('회의록을 복사했습니다');
+  },
+  chip(k) {
+    S.q = S.q === k ? '' : k;
+    $('#q').value = S.q;
+    $('#mlist').innerHTML = resultsHtml();
+    $('#chips').innerHTML = chipsHtml();
+  },
+  'rec-start': makeMinutes,
+
+  'b-new'() {
+    const last = [...S.bulletins].sort(byDateDesc)[0];
+    const date = nextSunday();
+    go({ name: 'bedit', doc: { ...normB(last ? structuredClone(last) : {}), id: newId(date), date } });
+    if (last) toast('지난 주보 내용을 불러왔습니다. 바뀐 곳만 고쳐 주세요', 4000);
+  },
+  'b-open'(id) { go({ name: 'bedit', doc: { ...normB(structuredClone(S.bulletins.find((b) => b.id === id))), saved: true } }); },
+  async 'b-save'() {
+    const { saved, ...b } = readBulletin();
+    try {
+      await saveDoc('bulletins', b);
+      S.view.doc.saved = true;
+      toast('저장했습니다');
+      render();
+    } catch (e) { toast('저장 실패: ' + e.message, 5000); }
+  },
+  async 'b-del'() {
+    if (!confirm('이 주보를 삭제할까요? 되돌릴 수 없습니다.')) return;
+    try { await removeDoc('bulletins', S.view.doc.id); go({ name: 'list' }); toast('삭제했습니다'); } catch (e) { toast('삭제 실패: ' + e.message, 5000); }
+  },
+  'b-png': bulletinPng,
+  'b-add'(list) { readBulletin()[list].push(B_NEW_ITEM[list]()); rerenderPage(); },
+  'b-rm'(path) {
+    const ks = path.split('.');
+    const i = Number(ks.pop());
+    getPath(readBulletin(), ks.join('.')).splice(i, 1);
+    rerenderPage();
+  },
+  'b-merge'(i) { const r = readBulletin().duty[i]; r.merged = !r.merged; rerenderPage(); },
+  'b-qr'(i) { qrPicked.i = Number(i); $('#b-qrfile').click(); },
+
+  async login() {
+    try { await fb.u.signInWithEmailAndPassword(fb.auth, $('#s-email').value.trim(), $('#s-pw').value); toast('로그인했습니다'); } catch { toast('이메일 또는 비밀번호가 맞지 않습니다', 4000); }
+  },
+  async logout() { await fb.u.signOut(fb.auth); },
+  'space-set'() { setSpace($('#s-space').value.trim()); toast('코드를 적용했습니다'); },
+  'space-new'() {
+    if (S.space && !confirm('새 코드를 만들면 빈 공간이 새로 생깁니다(기존 자료는 예전 코드에 그대로 남습니다). 계속할까요?')) return;
+    const a = crypto.getRandomValues(new Uint8Array(16));
+    setSpace([...a].map((x) => (x % 36).toString(36)).join(''));
+    toast('새 코드를 만들었습니다');
+  },
+  async 'link-copy'(link) { await navigator.clipboard.writeText(link); toast('공유 링크를 복사했습니다'); },
+  async 'upload-local'() {
+    const rows = await idbAll();
+    if (!rows.length) return toast('이 기기에 저장된 자료가 없습니다');
+    if (!confirm(`이 기기의 자료 ${rows.length}건을 클라우드로 올릴까요?`)) return;
+    try {
+      for (const { key, kind, ...doc } of rows) await saveDoc(kind, doc);
+      toast('올렸습니다');
+    } catch (e) { toast('올리기 실패: ' + e.message, 5000); }
+  },
+  async 'key-save'() {
+    const key = $('#s-gkey').value.trim();
+    localStorage.setItem('seogi.gkey', key);
+    localStorage.setItem('seogi.gmodel', $('#s-gmodel').value.trim() || DEFAULT_MODEL);
+    if (!key) return toast('키를 지웠습니다');
+    try {
+      const r = await fetch(`${G}/v1beta/models?pageSize=1`, { headers: { 'x-goog-api-key': key } });
+      toast(r.ok ? '저장했습니다. 키가 정상입니다' : '저장했지만 키가 올바르지 않은 것 같습니다', 4000);
+    } catch { toast('저장했습니다 (연결 확인은 못 했습니다)', 4000); }
+  },
+  export() {
+    const data = JSON.stringify({ app: 'seogi', exportedAt: new Date().toISOString(), minutes: S.minutes, bulletins: S.bulletins }, null, 1);
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([data], { type: 'application/json' }));
+    a.download = `서기노트_백업_${today()}.json`;
+    a.click();
+  },
+};
+
+function setSpace(code) {
+  S.space = code;
+  localStorage.setItem('seogi.space', code);
+  subscribe();
+  render();
+}
+
+async function importBackup(file) {
+  try {
+    const j = JSON.parse(await file.text());
+    const rows = [...(j.minutes || []).map((d) => ['minutes', d]), ...(j.bulletins || []).map((d) => ['bulletins', d])];
+    if (!rows.length) return toast('가져올 자료가 없습니다');
+    if (!confirm(`${rows.length}건을 가져올까요? 같은 자료는 덮어씁니다.`)) return;
+    for (const [kind, { key, kind: _k, ...doc }] of rows) if (doc.id) await saveDoc(kind, doc);
+    toast('가져왔습니다');
+    render();
+  } catch (e) { toast('가져오기 실패: ' + e.message, 5000); }
+}
+
+document.addEventListener('click', (e) => {
+  const el = e.target.closest('[data-act]');
+  if (!el || el.disabled) return;
+  const fn = ACT[el.dataset.act];
+  if (fn) Promise.resolve(fn(el.dataset.arg)).catch((err) => toast(err.message, 5000));
+});
+document.addEventListener('input', (e) => {
+  if (e.target.id === 'q') {
+    S.q = e.target.value;
+    $('#mlist').innerHTML = resultsHtml();
+    $('#chips').innerHTML = chipsHtml();
+  } else if (e.target.id === 'b-date') {
+    $$('.b-datetxt').forEach((el) => { el.textContent = fmtDot(e.target.value); });
+  } else if (e.target.dataset?.p) {
+    e.target.classList.toggle('is-empty', !e.target.innerText.trim());
+  }
+});
+document.addEventListener('change', (e) => {
+  if (e.target.id === 's-import' && e.target.files[0]) importBackup(e.target.files[0]);
+  if (e.target.id === 'b-qrfile' && e.target.files[0]) qrPicked(e.target.files[0]).catch(() => toast('이미지를 읽지 못했습니다'));
+});
+// 출력할 때는 편집 표시(추가·삭제 단추, 빈칸 표시)를 걷어낸 모양으로 바꿨다가 되돌린다.
+window.addEventListener('beforeprint', () => { if (S.view.name === 'bedit' && canEdit()) { readBulletin(); rerenderPage(false); } });
+window.addEventListener('afterprint', () => { if (S.view.name === 'bedit' && canEdit()) rerenderPage(true); });
+window.addEventListener('resize', fitPage);
+window.addEventListener('beforeunload', (e) => { if (isEditing()) e.preventDefault(); });
+
+async function start() {
+  const p = new URLSearchParams(location.search);
+  if (p.get('s')) {
+    S.space = p.get('s');
+    localStorage.setItem('seogi.space', S.space);
+    history.replaceState(null, '', location.pathname);
+  }
+  render();
+  try {
+    if (S.cloud) await initCloud();
+    else { await loadLocal(); render(); }
+  } catch (e) {
+    toast('자료를 불러오지 못했습니다: ' + e.message, 6000);
+  }
+  if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+}
+start();

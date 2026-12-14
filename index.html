@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>서기노트</title>
+<meta name="theme-color" content="#2f5d50">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="서기노트">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Gowun+Batang&family=Montserrat:wght@300&display=swap">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top no-print">
+  <h1>서기노트</h1>
+  <span id="mode" class="mode"></span>
+</header>
+<main id="main"></main>
+<nav class="tabs no-print">
+  <button data-act="tab" data-arg="minutes">회의록</button>
+  <button data-act="tab" data-arg="bulletin">주보</button>
+  <button data-act="tab" data-arg="settings">설정</button>
+</nav>
+<div id="toast" class="no-print"></div>
+<script src="html2canvas.min.js" defer></script>
+<script type="module" src="app.js"></script>
+</body>
+</html>
