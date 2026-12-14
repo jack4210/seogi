@@ -1,6 +1,6 @@
 import { FIREBASE_CONFIG } from './firebase-config.js';
 
-const APP_VERSION = 3;
+const APP_VERSION = 4;
 const FB = 'https://www.gstatic.com/firebasejs/10.14.1/';
 const G = 'https://generativelanguage.googleapis.com';
 const DEFAULT_MODEL = 'gemini-flash-latest';
@@ -438,14 +438,42 @@ async function gGen(key, model, parts, cfg) {
     headers: { 'x-goog-api-key': key, 'Content-Type': 'application/json' },
     body: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig: cfg }),
   });
-  if (!r.ok) throw new Error(await gErr(r));
+  if (!r.ok) throw Object.assign(new Error(await gErr(r)), { status: r.status });
   const c = (await r.json()).candidates?.[0];
   const text = (c?.content?.parts || []).filter((p) => !p.thought).map((p) => p.text || '').join('');
   if (!text) throw new Error('AI 응답이 비어 있습니다.' + (c?.finishReason ? ` (${c.finishReason})` : ''));
   return { text, truncated: c.finishReason === 'MAX_TOKENS' };
 }
 
-const TRANSCRIBE_PROMPT = (hint) => `이 녹음은 교회 청년부 임원회의(목사님과 임원진)입니다. 한국어로 처음부터 끝까지 빠짐없이 받아 적어 주세요.
+// 무료 한도(분당 사용량)에 걸리면 1분쯤 기다렸다가 다시 시도한다.
+async function gGenRetry(key, model, parts, cfg, onWait) {
+  for (let i = 0; ; i++) {
+    try { return await gGen(key, model, parts, cfg); } catch (e) {
+      if (e.status !== 429 || i >= 3) throw e;
+      onWait();
+      await sleep(65000);
+    }
+  }
+}
+
+// 녹음 길이(초). 알 수 없으면 0.
+function audioDuration(file) {
+  if (file === REC.file && REC.secs) return Promise.resolve(REC.secs);
+  return new Promise((res) => {
+    const a = new Audio();
+    const url = URL.createObjectURL(file);
+    const done = (v) => { URL.revokeObjectURL(url); res(Number.isFinite(v) && v > 0 ? v : 0); };
+    a.preload = 'metadata';
+    a.onloadedmetadata = () => done(a.duration);
+    a.onerror = () => done(0);
+    setTimeout(() => done(0), 8000);
+    a.src = url;
+  });
+}
+
+const SEG_SECS = 20 * 60; // 긴 녹음은 20분씩 나눠 받아 적는다(한 번에 받을 수 있는 글 분량에 한계가 있어서).
+
+const TRANSCRIBE_PROMPT = (hint, range) => `이 녹음은 교회 청년부 임원회의(목사님과 임원진)입니다. ${range ? `녹음 전체 중 [${mmss(range.from * 1000)}]부터 [${mmss(range.to * 1000)}]까지의 구간만 한국어로 빠짐없이 받아 적어 주세요. 그 밖의 구간은 쓰지 않습니다. 시간 표시는 녹음 전체 기준으로 씁니다.` : '한국어로 처음부터 끝까지 빠짐없이 받아 적어 주세요.'}
 
 규칙:
 - 말한 사람이 바뀌면 줄을 바꾸고 "이름: " 또는 "화자1: "처럼 앞에 표시합니다. 이름을 알 수 있으면 이름을 씁니다.
@@ -500,10 +528,20 @@ async function makeMinutes() {
     lock = await navigator.wakeLock?.request('screen').catch(() => null);
     step('1/3 녹음 파일 올리는 중…');
     uploaded = await gUpload(file, key, (p) => step(`1/3 녹음 파일 올리는 중… ${Math.round(p * 100)}%`));
-    step('2/3 음성을 글로 옮기는 중… (가장 오래 걸립니다)');
-    const tr = await gGen(key, model, [{ file_data: { mime_type: uploaded.mimeType || audioMime(file), file_uri: uploaded.uri } }, { text: TRANSCRIBE_PROMPT(hint) }], { temperature: 0.1, maxOutputTokens: 65536 });
+    const audio = { file_data: { mime_type: uploaded.mimeType || audioMime(file), file_uri: uploaded.uri } };
+    const dur = await audioDuration(file);
+    const segs = dur > 30 * 60 ? Math.ceil(dur / SEG_SECS) : 1;
+    const tr = { text: '', truncated: false };
+    for (let i = 0; i < segs; i++) {
+      const label = `2/3 음성을 글로 옮기는 중…${segs > 1 ? ` (${i + 1}/${segs} 구간)` : ' (가장 오래 걸립니다)'}`;
+      step(label);
+      const range = segs > 1 ? { from: i * SEG_SECS, to: Math.min(dur, (i + 1) * SEG_SECS) } : null;
+      const part = await gGenRetry(key, model, [audio, { text: TRANSCRIBE_PROMPT(hint, range) }], { temperature: 0.1, maxOutputTokens: 65536 }, () => step(label + ' 사용 한도 때문에 1분쯤 기다립니다'));
+      tr.text += part.text.trim() + '\n';
+      tr.truncated = tr.truncated || part.truncated;
+    }
     step('3/3 회의록으로 정리하는 중…');
-    const mi = await gGen(key, model, [{ text: MINUTES_PROMPT(tr.text, fmtDate(date), hint) }], { temperature: 0.2, maxOutputTokens: 16384, responseMimeType: 'application/json', responseSchema: MINUTES_SCHEMA });
+    const mi = await gGenRetry(key, model, [{ text: MINUTES_PROMPT(tr.text, fmtDate(date), hint) }], { temperature: 0.2, maxOutputTokens: 16384, responseMimeType: 'application/json', responseSchema: MINUTES_SCHEMA }, () => step('3/3 회의록으로 정리하는 중… 사용 한도 때문에 1분쯤 기다립니다'));
     let j;
     try { j = JSON.parse(mi.text); } catch { j = { title: '', attendees: '', keywords: [], summary: '', body: mi.text }; }
     S.view = {
