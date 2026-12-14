@@ -88,6 +88,16 @@ input[type="date"] { min-height: 44px; padding: 0 10px; border: 1px solid var(--
 .notice { padding: 12px 14px; border-radius: 10px; background: #fff6d8; border: 1px solid #ecd98b; font-size: 14px; margin: 10px 0; }
 .help { font-size: 13px; color: var(--sub); font-weight: 400; }
 .linkbtn { border: 0; background: none; padding: 6px 0; color: var(--main); text-decoration: underline; font-size: 13px; cursor: pointer; }
+.recbox { background: #fff; border: 1px solid var(--line); border-radius: 14px; padding: 14px; margin: 10px 0 4px; }
+.recbox audio { width: 100%; margin-top: 10px; }
+.rec-go { width: 100%; min-height: 56px; font-size: 17px; font-weight: 600; gap: 10px; }
+.rec-dot { width: 14px; height: 14px; border-radius: 50%; background: #d23b2a; flex: none; }
+.rec-live .rec-dot { animation: blink 1.2s ease-in-out infinite; }
+.rec-dot.paused { background: #b9b9b9; animation: none; }
+@keyframes blink { 50% { opacity: .25; } }
+.rec-live { display: flex; align-items: center; gap: 10px; font-size: 15px; color: var(--sub); }
+.rec-live b { font-size: 30px; color: var(--ink); font-variant-numeric: tabular-nums; }
+.rec-done { font-size: 15px; }
 .prog { display: flex; align-items: center; gap: 10px; min-height: 24px; margin: 12px 0; font-size: 15px; }
 .spin { width: 20px; height: 20px; border: 3px solid var(--main-soft); border-top-color: var(--main); border-radius: 50%; animation: sp 0.9s linear infinite; }
 @keyframes sp { to { transform: rotate(360deg); } }

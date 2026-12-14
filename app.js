@@ -1,6 +1,6 @@
 import { FIREBASE_CONFIG } from './firebase-config.js';
 
-const APP_VERSION = 2;
+const APP_VERSION = 3;
 const FB = 'https://www.gstatic.com/firebasejs/10.14.1/';
 const G = 'https://generativelanguage.googleapis.com';
 const DEFAULT_MODEL = 'gemini-flash-latest';
@@ -45,16 +45,20 @@ function toast(msg, ms = 2600) {
 
 function idb() {
   return new Promise((res, rej) => {
-    const r = indexedDB.open('seogi', 1);
-    r.onupgradeneeded = () => r.result.createObjectStore('docs', { keyPath: 'key' });
+    const r = indexedDB.open('seogi', 2);
+    r.onupgradeneeded = () => {
+      const names = r.result.objectStoreNames;
+      if (!names.contains('docs')) r.result.createObjectStore('docs', { keyPath: 'key' });
+      if (!names.contains('rec')) r.result.createObjectStore('rec', { autoIncrement: true }); // 녹음 중 조각(끊겨도 되살리기 위함)
+    };
     r.onsuccess = () => res(r.result);
     r.onerror = () => rej(r.error);
   });
 }
-async function idbRun(mode, fn) {
+async function idbRun(mode, fn, store = 'docs') {
   const db = await idb();
   return new Promise((res, rej) => {
-    const q = fn(db.transaction('docs', mode).objectStore('docs'));
+    const q = fn(db.transaction(store, mode).objectStore(store));
     q.onsuccess = () => res(q.result);
     q.onerror = () => rej(q.error);
   });
@@ -264,7 +268,8 @@ function recHtml() {
   return `
     <h2 class="vt">녹음으로 회의록 작성</h2>
     ${hasKey ? '' : `<div class="notice">먼저 <b>설정</b>에서 Gemini API 키를 입력해 주세요.</div>`}
-    <label>녹음 파일<input id="r-file" type="file" accept="audio/*"></label>
+    <div id="rec-box" class="recbox"></div>
+    <label>또는 녹음 파일 선택<input id="r-file" type="file" accept="audio/*"></label>
     <p class="help">갤럭시: 파일 선택 → ‘음성 녹음’을 고르면 녹음 목록이 열립니다.<br>
       아이폰: 음성 메모 앱에서 녹음의 ⋯ → ‘파일에 저장’을 한 뒤 여기서 선택합니다.<br>
       <button class="linkbtn" data-act="rec-anyfile">파일이 안 보이면 모든 파일에서 고르기</button></p>
@@ -276,8 +281,100 @@ function recHtml() {
       <button class="btn" data-act="m-cancel">취소</button>
       <button class="btn primary grow" data-act="rec-start" ${hasKey ? '' : 'disabled'}>회의록 만들기</button>
     </div>
-    <p class="help">녹음 파일은 인식에만 쓰이고 저장되지 않습니다. 1시간 분량은 몇 분 걸릴 수 있으니 화면을 켜 둔 채 기다려 주세요.</p>`;
+    <p class="help">녹음은 회의록을 만드는 데만 쓰이고 앱에 따로 보관되지 않습니다. 남겨 두려면 ‘녹음 파일 보관하기’를 눌러 주세요. 1시간 분량은 몇 분 걸릴 수 있으니 화면을 켜 둔 채 기다려 주세요.</p>`;
 }
+
+/* ───────── 앱에서 바로 녹음 ───────── */
+
+const REC = { mr: null, stream: null, chunks: [], mime: '', t0: 0, acc: 0, timer: null, lock: null, file: null, secs: 0, url: '', restored: false };
+const recElapsed = () => REC.acc + (REC.mr?.state === 'recording' ? Date.now() - REC.t0 : 0);
+const mmss = (ms) => {
+  const t = Math.floor(ms / 1000);
+  const h = Math.floor(t / 3600);
+  return (h ? h + ':' : '') + String(Math.floor((t % 3600) / 60)).padStart(h ? 2 : 1, '0') + ':' + String(t % 60).padStart(2, '0');
+};
+const recFileOf = (chunks, mime) => new File(chunks, `회의녹음_${today()}.${/mp4/.test(mime) ? 'm4a' : 'webm'}`, { type: (mime || 'audio/webm').split(';')[0] });
+
+function recUi() {
+  const box = $('#rec-box');
+  if (!box) return;
+  if (REC.mr) {
+    const paused = REC.mr.state === 'paused';
+    box.innerHTML = `
+      <div class="rec-live"><span class="rec-dot${paused ? ' paused' : ''}"></span><b id="rec-time">${mmss(recElapsed())}</b><span>${paused ? '일시정지' : '녹음 중'}</span></div>
+      <div class="row"><button class="btn" data-act="rec-pause">${paused ? '계속 녹음' : '일시정지'}</button><button class="btn primary grow" data-act="rec-stop">녹음 끝내기</button></div>
+      <p class="help">화면을 켜 둔 채 이 앱을 열어 두세요. 전화가 오거나 다른 앱으로 넘어가면 녹음이 끊길 수 있습니다.</p>`;
+  } else if (REC.file) {
+    if (!REC.url) REC.url = URL.createObjectURL(REC.file);
+    box.innerHTML = `
+      <div class="rec-done"><b>${REC.restored ? '저장해 둔 지난 녹음' : '녹음 완료'}</b>${REC.secs ? ' · ' + mmss(REC.secs * 1000) : ''} · ${(REC.file.size / 1048576).toFixed(1)}MB</div>
+      <audio controls src="${REC.url}"></audio>
+      <div class="row wrap"><button class="btn sm" data-act="rec-save">녹음 파일 보관하기</button><button class="btn sm danger" data-act="rec-clear">지우고 다시 녹음</button></div>
+      <p class="help">아래 ‘회의록 만들기’를 누르면 이 녹음으로 작성합니다.</p>`;
+  } else {
+    box.innerHTML = `<button class="btn rec-go" data-act="rec-go"><span class="rec-dot"></span>앱에서 바로 녹음</button>`;
+  }
+}
+
+async function recStart() {
+  if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) return toast('이 브라우저에서는 녹음할 수 없습니다', 4000);
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: true, autoGainControl: true } });
+  } catch {
+    return toast('마이크 사용을 허용해 주세요', 4000);
+  }
+  idbRun('readwrite', (s) => s.clear(), 'rec').catch(() => {});
+  const mime = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm'].find((m) => MediaRecorder.isTypeSupported(m)) || '';
+  const mr = new MediaRecorder(stream, { ...(mime ? { mimeType: mime } : {}), audioBitsPerSecond: 48000 });
+  Object.assign(REC, { mr, stream, chunks: [], mime: mr.mimeType || mime, t0: Date.now(), acc: 0, file: null, restored: false });
+  mr.ondataavailable = (e) => {
+    if (!e.data.size) return;
+    REC.chunks.push(e.data);
+    idbRun('readwrite', (s) => s.add(e.data), 'rec').catch(() => {});
+  };
+  mr.onstop = recDone;
+  mr.onerror = () => toast('녹음 중 문제가 생겼습니다. 지금까지 녹음한 부분은 남아 있습니다', 5000);
+  mr.start(5000);
+  REC.lock = await navigator.wakeLock?.request('screen').catch(() => null);
+  REC.timer = setInterval(() => { const t = $('#rec-time'); if (t) t.textContent = mmss(recElapsed()); }, 500);
+  recUi();
+}
+
+function recPause() {
+  if (!REC.mr) return;
+  if (REC.mr.state === 'recording') { REC.acc = recElapsed(); REC.mr.pause(); } else { REC.t0 = Date.now(); REC.mr.resume(); }
+  recUi();
+}
+
+function recStop() {
+  if (!REC.mr) return;
+  REC.acc = recElapsed();
+  if (REC.mr.state !== 'inactive') REC.mr.stop(); else recDone();
+}
+
+function recDone() {
+  clearInterval(REC.timer);
+  REC.stream?.getTracks().forEach((t) => t.stop());
+  REC.lock?.release?.();
+  if (REC.url) URL.revokeObjectURL(REC.url);
+  Object.assign(REC, { file: REC.chunks.length ? recFileOf(REC.chunks, REC.mime) : null, secs: Math.round(REC.acc / 1000), mr: null, stream: null, lock: null, url: '' });
+  if (!REC.file) toast('녹음된 내용이 없습니다');
+  recUi();
+}
+
+// 녹음 도중 앱이 닫혔다면, 저장해 둔 조각으로 되살린다.
+async function recRestore() {
+  if (REC.mr || REC.file) return;
+  const chunks = await idbRun('readonly', (s) => s.getAll(), 'rec').catch(() => []);
+  if (!chunks.length || REC.mr || REC.file) return;
+  Object.assign(REC, { file: recFileOf(chunks, chunks[0].type), secs: 0, restored: true });
+  recUi();
+}
+
+document.addEventListener('visibilitychange', async () => {
+  if (document.visibilityState === 'visible' && REC.mr) REC.lock = await navigator.wakeLock?.request('screen').catch(() => null);
+});
 
 /* ───────── Gemini: 녹음 → 녹취 → 회의록 ───────── */
 
@@ -291,7 +388,7 @@ async function gErr(r) {
 
 function audioMime(file) {
   const ext = file.name.split('.').pop().toLowerCase();
-  const map = { m4a: 'audio/mp4', mp4: 'video/mp4', mp3: 'audio/mp3', wav: 'audio/wav', aac: 'audio/aac', ogg: 'audio/ogg', flac: 'audio/flac', aiff: 'audio/aiff', webm: 'audio/webm', '3gp': 'video/3gpp', amr: 'audio/amr' };
+  const map = { m4a: 'audio/mp4', mp4: 'video/mp4', mp3: 'audio/mp3', wav: 'audio/wav', aac: 'audio/aac', ogg: 'audio/ogg', flac: 'audio/flac', aiff: 'audio/aiff', webm: 'audio/webm', weba: 'audio/webm', '3gp': 'video/3gpp', amr: 'audio/amr' };
   return map[ext] || file.type || 'audio/mp3';
 }
 
@@ -385,12 +482,13 @@ const MINUTES_SCHEMA = {
 };
 
 async function makeMinutes() {
-  const file = $('#r-file').files[0];
+  if (REC.mr) return toast('먼저 녹음을 끝내 주세요');
+  const file = $('#r-file').files[0] || REC.file;
   const date = $('#r-date').value || today();
   const hint = $('#r-hint').value.trim();
   const key = localStorage.getItem('seogi.gkey');
   const model = localStorage.getItem('seogi.gmodel') || DEFAULT_MODEL;
-  if (!file) return toast('녹음 파일을 선택해 주세요');
+  if (!file) return toast('녹음을 하거나 녹음 파일을 선택해 주세요');
   localStorage.setItem('seogi.hint', hint);
   const prog = $('#r-prog');
   const step = (msg) => { if (prog.isConnected) prog.innerHTML = `<div class="spin"></div><span>${esc(msg)}</span>`; };
@@ -733,6 +831,7 @@ function render() {
   main.innerHTML = html;
   main.classList.toggle('wide', v.name === 'bedit');
   fitPage();
+  if (v.name === 'rec') { recUi(); recRestore(); }
 }
 
 // 자료가 바뀌었을 때: 작성 중인 화면은 건드리지 않고, 검색 중이면 결과만 바꾼다.
@@ -753,6 +852,7 @@ function refresh() {
 }
 
 function go(view) {
+  if (REC.mr && view.name !== 'rec') recStop(); // 화면을 떠나면 녹음을 끝내고 보관한다
   S.view = view;
   render();
   window.scrollTo(0, 0);
@@ -815,6 +915,23 @@ const ACT = {
     $('#chips').innerHTML = chipsHtml();
   },
   'rec-start': makeMinutes,
+  'rec-go': recStart,
+  'rec-pause': recPause,
+  'rec-stop': recStop,
+  async 'rec-save'() {
+    if (/iPhone|iPad|Android/i.test(navigator.userAgent) && navigator.canShare?.({ files: [REC.file] })) return navigator.share({ files: [REC.file] }).catch(() => {});
+    const a = document.createElement('a');
+    a.href = REC.url;
+    a.download = REC.file.name;
+    a.click();
+  },
+  'rec-clear'() {
+    if (!confirm('이 녹음을 지울까요? 되돌릴 수 없습니다.')) return;
+    if (REC.url) URL.revokeObjectURL(REC.url);
+    Object.assign(REC, { file: null, url: '', chunks: [], restored: false });
+    idbRun('readwrite', (s) => s.clear(), 'rec').catch(() => {});
+    recUi();
+  },
   'rec-anyfile'() { const f = $('#r-file'); f.removeAttribute('accept'); f.click(); },
 
   'b-new'() {
