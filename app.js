@@ -1,6 +1,6 @@
 import { FIREBASE_CONFIG } from './firebase-config.js';
 
-const APP_VERSION = 1;
+const APP_VERSION = 2;
 const FB = 'https://www.gstatic.com/firebasejs/10.14.1/';
 const G = 'https://generativelanguage.googleapis.com';
 const DEFAULT_MODEL = 'gemini-flash-latest';
@@ -264,7 +264,10 @@ function recHtml() {
   return `
     <h2 class="vt">녹음으로 회의록 작성</h2>
     ${hasKey ? '' : `<div class="notice">먼저 <b>설정</b>에서 Gemini API 키를 입력해 주세요.</div>`}
-    <label>녹음 파일<input id="r-file" type="file" accept="audio/*,video/mp4,.m4a,.mp3,.wav,.aac,.ogg,.flac"></label>
+    <label>녹음 파일<input id="r-file" type="file" accept="audio/*"></label>
+    <p class="help">갤럭시: 파일 선택 → ‘음성 녹음’을 고르면 녹음 목록이 열립니다.<br>
+      아이폰: 음성 메모 앱에서 녹음의 ⋯ → ‘파일에 저장’을 한 뒤 여기서 선택합니다.<br>
+      <button class="linkbtn" data-act="rec-anyfile">파일이 안 보이면 모든 파일에서 고르기</button></p>
     <label>회의 날짜<input id="r-date" type="date" value="${today()}"></label>
     <label>참고 정보 <small>참석자 이름, 자주 나오는 고유명사를 적어 두면 더 정확합니다</small>
       <textarea id="r-hint" rows="3" placeholder="예: 참석 - 김○○ 목사님, 이○○ 회장, 박○○ 서기 / 겨울수련회, 새가족반">${esc(localStorage.getItem('seogi.hint') || '')}</textarea></label>
@@ -812,6 +815,7 @@ const ACT = {
     $('#chips').innerHTML = chipsHtml();
   },
   'rec-start': makeMinutes,
+  'rec-anyfile'() { const f = $('#r-file'); f.removeAttribute('accept'); f.click(); },
 
   'b-new'() {
     const last = [...S.bulletins].sort(byDateDesc)[0];

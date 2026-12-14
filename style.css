@@ -87,6 +87,7 @@ textarea { resize: vertical; line-height: 1.6; }
 input[type="date"] { min-height: 44px; padding: 0 10px; border: 1px solid var(--line); border-radius: 10px; background: #fff; }
 .notice { padding: 12px 14px; border-radius: 10px; background: #fff6d8; border: 1px solid #ecd98b; font-size: 14px; margin: 10px 0; }
 .help { font-size: 13px; color: var(--sub); font-weight: 400; }
+.linkbtn { border: 0; background: none; padding: 6px 0; color: var(--main); text-decoration: underline; font-size: 13px; cursor: pointer; }
 .prog { display: flex; align-items: center; gap: 10px; min-height: 24px; margin: 12px 0; font-size: 15px; }
 .spin { width: 20px; height: 20px; border: 3px solid var(--main-soft); border-top-color: var(--main); border-radius: 50%; animation: sp 0.9s linear infinite; }
 @keyframes sp { to { transform: rotate(360deg); } }
