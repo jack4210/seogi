@@ -1,6 +1,6 @@
 import { FIREBASE_CONFIG } from './firebase-config.js';
 
-const APP_VERSION = 4;
+const APP_VERSION = 5;
 const FB = 'https://www.gstatic.com/firebasejs/10.14.1/';
 const G = 'https://generativelanguage.googleapis.com';
 const DEFAULT_MODEL = 'gemini-flash-latest';
@@ -284,31 +284,49 @@ function recHtml() {
     <p class="help">녹음은 회의록을 만드는 데만 쓰이고 앱에 따로 보관되지 않습니다. 남겨 두려면 ‘녹음 파일 보관하기’를 눌러 주세요. 1시간 분량은 몇 분 걸릴 수 있으니 화면을 켜 둔 채 기다려 주세요.</p>`;
 }
 
-/* ───────── 앱에서 바로 녹음 ───────── */
+/* ───────── 앱에서 바로 녹음 ─────────
+   화면이 꺼지거나 전화가 오면 휴대폰이 마이크를 끊는다. 그때까지의 녹음은 '부분'으로 닫아 보관하고,
+   앱이 다시 화면에 오면 새 부분으로 저절로 이어 녹음한다. 회의록은 모든 부분을 차례로 이어 만든다. */
 
-const REC = { mr: null, stream: null, chunks: [], mime: '', t0: 0, acc: 0, timer: null, lock: null, file: null, secs: 0, url: '', restored: false };
-const recElapsed = () => REC.acc + (REC.mr?.state === 'recording' ? Date.now() - REC.t0 : 0);
+const REC = {
+  on: false, mr: null, stream: null, chunks: [], parts: [], files: null, mime: '',
+  run: false, t0: 0, acc: 0, partAcc: 0, timer: null, lock: null,
+  stopping: false, resuming: false, lastData: 0, hiddenAt: 0, gapMs: 0, restored: false, urls: [],
+};
+const recElapsed = () => REC.acc + (REC.run ? Date.now() - REC.t0 : 0);
+function setRun(v) {
+  if (v === REC.run) return;
+  if (v) REC.t0 = Date.now(); else REC.acc += Date.now() - REC.t0;
+  REC.run = v;
+}
 const mmss = (ms) => {
   const t = Math.floor(ms / 1000);
   const h = Math.floor(t / 3600);
   return (h ? h + ':' : '') + String(Math.floor((t % 3600) / 60)).padStart(h ? 2 : 1, '0') + ':' + String(t % 60).padStart(2, '0');
 };
-const recFileOf = (chunks, mime) => new File(chunks, `회의녹음_${today()}.${/mp4/.test(mime) ? 'm4a' : 'webm'}`, { type: (mime || 'audio/webm').split(';')[0] });
+const recFileOf = (chunks, mime, n) => new File(chunks, `회의녹음_${today()}_${n}.${/mp4/.test(mime) ? 'm4a' : 'webm'}`, { type: (mime || 'audio/webm').split(';')[0] });
+const getMic = () => navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: true, autoGainControl: true } });
+const keepAwake = async () => { REC.lock = await navigator.wakeLock?.request('screen').catch(() => null); };
 
 function recUi() {
   const box = $('#rec-box');
   if (!box) return;
-  if (REC.mr) {
-    const paused = REC.mr.state === 'paused';
+  if (REC.on) {
+    const paused = REC.mr?.state === 'paused';
+    const lost = !REC.mr;
     box.innerHTML = `
-      <div class="rec-live"><span class="rec-dot${paused ? ' paused' : ''}"></span><b id="rec-time">${mmss(recElapsed())}</b><span>${paused ? '일시정지' : '녹음 중'}</span></div>
-      <div class="row"><button class="btn" data-act="rec-pause">${paused ? '계속 녹음' : '일시정지'}</button><button class="btn primary grow" data-act="rec-stop">녹음 끝내기</button></div>
-      <p class="help">화면을 켜 둔 채 이 앱을 열어 두세요. 전화가 오거나 다른 앱으로 넘어가면 녹음이 끊길 수 있습니다.</p>`;
-  } else if (REC.file) {
-    if (!REC.url) REC.url = URL.createObjectURL(REC.file);
+      <div class="rec-live"><span class="rec-dot${paused || lost ? ' paused' : ''}"></span><b id="rec-time">${mmss(recElapsed())}</b>
+        <span>${lost ? '다시 연결하는 중…' : paused ? '일시정지' : '녹음 중'}</span></div>
+      ${REC.gapMs ? `<div class="notice">화면이 꺼졌거나 다른 앱·전화 중이던 약 ${Math.max(1, Math.round(REC.gapMs / 60000))}분은 녹음되지 않았을 수 있습니다. 그 전까지의 녹음은 그대로 있고, 지금은 이어서 녹음하고 있습니다.</div>` : ''}
+      <div class="row"><button class="btn" data-act="rec-pause">${lost ? '이어서 녹음' : paused ? '계속 녹음' : '일시정지'}</button><button class="btn primary grow" data-act="rec-stop">녹음 끝내기</button></div>
+      <p class="help">화면을 켜 둔 채 이 앱을 열어 두세요. 화면이 꺼지거나 전화가 와도 그때까지의 녹음은 남고, 앱으로 돌아오면 저절로 이어서 녹음합니다.</p>`;
+  } else if (REC.files) {
+    if (!REC.urls.length) REC.urls = REC.files.map((f) => URL.createObjectURL(f));
+    const secs = REC.files.reduce((a, f) => a + (f.secs || 0), 0);
+    const mb = REC.files.reduce((a, f) => a + f.size, 0) / 1048576;
     box.innerHTML = `
-      <div class="rec-done"><b>${REC.restored ? '저장해 둔 지난 녹음' : '녹음 완료'}</b>${REC.secs ? ' · ' + mmss(REC.secs * 1000) : ''} · ${(REC.file.size / 1048576).toFixed(1)}MB</div>
-      <audio controls src="${REC.url}"></audio>
+      <div class="rec-done"><b>${REC.restored ? '저장해 둔 지난 녹음' : '녹음 완료'}</b>${secs ? ' · ' + mmss(secs * 1000) : ''} · ${mb.toFixed(1)}MB${REC.files.length > 1 ? ` · ${REC.files.length}개 부분(중간에 끊긴 뒤 이어 녹음)` : ''}</div>
+      ${REC.urls.map((u) => `<audio controls src="${u}"></audio>`).join('')}
       <div class="row wrap"><button class="btn sm" data-act="rec-save">녹음 파일 보관하기</button><button class="btn sm danger" data-act="rec-clear">지우고 다시 녹음</button></div>
       <p class="help">아래 ‘회의록 만들기’를 누르면 이 녹음으로 작성합니다.</p>`;
   } else {
@@ -316,64 +334,138 @@ function recUi() {
   }
 }
 
-async function recStart() {
-  if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) return toast('이 브라우저에서는 녹음할 수 없습니다', 4000);
-  let stream;
-  try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: true, autoGainControl: true } });
-  } catch {
-    return toast('마이크 사용을 허용해 주세요', 4000);
-  }
-  idbRun('readwrite', (s) => s.clear(), 'rec').catch(() => {});
+// 새 '부분' 녹음을 시작한다.
+function recBegin(stream) {
   const mime = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm'].find((m) => MediaRecorder.isTypeSupported(m)) || '';
   const mr = new MediaRecorder(stream, { ...(mime ? { mimeType: mime } : {}), audioBitsPerSecond: 48000 });
-  Object.assign(REC, { mr, stream, chunks: [], mime: mr.mimeType || mime, t0: Date.now(), acc: 0, file: null, restored: false });
+  const p = REC.parts.length;
+  Object.assign(REC, { mr, stream, chunks: [], mime: mr.mimeType || mime, partAcc: REC.acc, lastData: Date.now() });
   mr.ondataavailable = (e) => {
+    REC.lastData = Date.now();
     if (!e.data.size) return;
     REC.chunks.push(e.data);
-    idbRun('readwrite', (s) => s.add(e.data), 'rec').catch(() => {});
+    idbRun('readwrite', (s) => s.add({ p, b: e.data }), 'rec').catch(() => {}); // 5초마다 기기에 보관
   };
-  mr.onstop = recDone;
-  mr.onerror = () => toast('녹음 중 문제가 생겼습니다. 지금까지 녹음한 부분은 남아 있습니다', 5000);
+  mr.onstop = () => partEnd(mr);
+  mr.onerror = () => recCut();
+  stream.getTracks().forEach((t) => { t.onended = () => { if (REC.mr === mr) recCut(); }; });
   mr.start(5000);
-  REC.lock = await navigator.wakeLock?.request('screen').catch(() => null);
-  REC.timer = setInterval(() => { const t = $('#rec-time'); if (t) t.textContent = mmss(recElapsed()); }, 500);
+  setRun(true);
+}
+
+// 지금 부분을 닫는다(끊겼을 때·끝낼 때). 멈춘 녹음기가 대답하지 않아도 1.5초 뒤 강제로 닫는다.
+function recCut() {
+  const mr = REC.mr;
+  if (!mr) return;
+  try { if (mr.state !== 'inactive') mr.stop(); } catch { /* 이미 멈춤 */ }
+  setTimeout(() => partEnd(mr), 1500);
+}
+
+function partEnd(mr) {
+  if (REC.mr !== mr) return;
+  setRun(false);
+  const size = REC.chunks.reduce((a, c) => a + c.size, 0);
+  if (size > 20000) {
+    const f = recFileOf(REC.chunks, REC.mime, REC.parts.length + 1);
+    f.secs = Math.round((REC.acc - REC.partAcc) / 1000);
+    REC.parts.push(f);
+  }
+  REC.stream?.getTracks().forEach((t) => { t.onended = null; t.stop(); });
+  Object.assign(REC, { mr: null, stream: null, chunks: [] });
+  if (REC.stopping) return recFinish();
+  recUi();
+  recResume();
+}
+
+// 끊긴 뒤 이어 녹음. 앱이 화면에 보일 때만 마이크를 다시 잡을 수 있다.
+async function recResume() {
+  if (!REC.on || REC.mr || REC.resuming || REC.stopping || document.visibilityState !== 'visible') return;
+  REC.resuming = true;
+  try {
+    const stream = await getMic();
+    if (REC.on && !REC.mr && !REC.stopping) recBegin(stream); else stream.getTracks().forEach((t) => t.stop());
+    await keepAwake();
+  } catch { /* 다음 확인 때 다시 시도 */ }
+  REC.resuming = false;
   recUi();
 }
 
+async function recStart() {
+  if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) return toast('이 브라우저에서는 녹음할 수 없습니다', 4000);
+  let stream;
+  try { stream = await getMic(); } catch { return toast('마이크 사용을 허용해 주세요', 4000); }
+  idbRun('readwrite', (s) => s.clear(), 'rec').catch(() => {});
+  REC.urls.forEach((u) => URL.revokeObjectURL(u));
+  Object.assign(REC, { on: true, parts: [], files: null, urls: [], acc: 0, run: false, gapMs: 0, restored: false, stopping: false });
+  recBegin(stream);
+  await keepAwake();
+  REC.timer = setInterval(recTick, 1000);
+  recUi();
+}
+
+function recTick() {
+  const t = $('#rec-time');
+  if (t) t.textContent = mmss(recElapsed());
+  if (document.visibilityState !== 'visible') return;
+  if (!REC.mr) return recResume();
+  // 녹음 중인데 20초 넘게 소리 조각이 오지 않으면 녹음기가 멈춘 것으로 보고 새 부분으로 잇는다.
+  if (REC.mr.state === 'recording' && Date.now() - REC.lastData > 20000) recCut();
+}
+
 function recPause() {
-  if (!REC.mr) return;
-  if (REC.mr.state === 'recording') { REC.acc = recElapsed(); REC.mr.pause(); } else { REC.t0 = Date.now(); REC.mr.resume(); }
+  if (!REC.on) return;
+  if (!REC.mr) return recResume();
+  if (REC.mr.state === 'recording') { REC.mr.pause(); setRun(false); } else { REC.mr.resume(); REC.lastData = Date.now(); setRun(true); }
   recUi();
 }
 
 function recStop() {
-  if (!REC.mr) return;
-  REC.acc = recElapsed();
-  if (REC.mr.state !== 'inactive') REC.mr.stop(); else recDone();
+  if (!REC.on || REC.stopping) return;
+  REC.stopping = true;
+  if (REC.mr) recCut(); else recFinish();
 }
 
-function recDone() {
+function recFinish() {
   clearInterval(REC.timer);
-  REC.stream?.getTracks().forEach((t) => t.stop());
   REC.lock?.release?.();
-  if (REC.url) URL.revokeObjectURL(REC.url);
-  Object.assign(REC, { file: REC.chunks.length ? recFileOf(REC.chunks, REC.mime) : null, secs: Math.round(REC.acc / 1000), mr: null, stream: null, lock: null, url: '' });
-  if (!REC.file) toast('녹음된 내용이 없습니다');
+  Object.assign(REC, { on: false, stopping: false, lock: null, files: REC.parts.length ? REC.parts : null, parts: [] });
+  if (!REC.files) toast('녹음된 내용이 없습니다');
   recUi();
 }
 
-// 녹음 도중 앱이 닫혔다면, 저장해 둔 조각으로 되살린다.
+// 녹음 도중 앱이 닫혔다면, 기기에 보관해 둔 조각으로 되살린다.
 async function recRestore() {
-  if (REC.mr || REC.file) return;
-  const chunks = await idbRun('readonly', (s) => s.getAll(), 'rec').catch(() => []);
-  if (!chunks.length || REC.mr || REC.file) return;
-  Object.assign(REC, { file: recFileOf(chunks, chunks[0].type), secs: 0, restored: true });
+  if (REC.on || REC.files) return;
+  const rows = await idbRun('readonly', (s) => s.getAll(), 'rec').catch(() => []);
+  if (!rows.length || REC.on || REC.files) return;
+  const byPart = new Map();
+  for (const r of rows) {
+    const { p, b } = r instanceof Blob ? { p: 0, b: r } : r;
+    if (!byPart.has(p)) byPart.set(p, []);
+    byPart.get(p).push(b);
+  }
+  const files = [...byPart.keys()].sort((a, b) => a - b).map((p, i) => recFileOf(byPart.get(p), byPart.get(p)[0].type, i + 1)).filter((f) => f.size > 20000);
+  if (!files.length) return;
+  Object.assign(REC, { files, restored: true, urls: [] });
   recUi();
 }
 
-document.addEventListener('visibilitychange', async () => {
-  if (document.visibilityState === 'visible' && REC.mr) REC.lock = await navigator.wakeLock?.request('screen').catch(() => null);
+document.addEventListener('visibilitychange', () => {
+  if (!REC.on) return;
+  if (document.visibilityState !== 'visible') { REC.hiddenAt = Date.now(); return; }
+  const away = REC.hiddenAt ? Date.now() - REC.hiddenAt : 0;
+  REC.hiddenAt = 0;
+  REC.lastData = Date.now();
+  keepAwake();
+  // 돌아온 뒤 잠깐 기다렸다가 마이크가 살아 있는지 본다. 죽었으면 새 부분으로 잇는다.
+  setTimeout(() => {
+    if (!REC.on) return;
+    const track = REC.stream?.getAudioTracks()[0];
+    const dead = !REC.mr || !track || track.readyState === 'ended' || track.muted;
+    if (dead && away > 5000) REC.gapMs += away;
+    if (REC.mr && dead) recCut(); else if (!REC.mr) recResume();
+    recUi();
+  }, 1200);
 });
 
 /* ───────── Gemini: 녹음 → 녹취 → 회의록 ───────── */
@@ -458,11 +550,10 @@ async function gGenRetry(key, model, parts, cfg, onWait) {
 
 // 녹음 길이(초). 알 수 없으면 0.
 function audioDuration(file) {
-  if (file === REC.file && REC.secs) return Promise.resolve(REC.secs);
   return new Promise((res) => {
     const a = new Audio();
     const url = URL.createObjectURL(file);
-    const done = (v) => { URL.revokeObjectURL(url); res(Number.isFinite(v) && v > 0 ? v : 0); };
+    const done = (v) => { URL.revokeObjectURL(url); res(Number.isFinite(v) && v > 0 ? v : file.secs || 0); };
     a.preload = 'metadata';
     a.onloadedmetadata = () => done(a.duration);
     a.onerror = () => done(0);
@@ -510,35 +601,41 @@ const MINUTES_SCHEMA = {
 };
 
 async function makeMinutes() {
-  if (REC.mr) return toast('먼저 녹음을 끝내 주세요');
-  const file = $('#r-file').files[0] || REC.file;
+  if (REC.on) return toast('먼저 녹음을 끝내 주세요');
+  const picked = $('#r-file').files[0];
+  const files = picked ? [picked] : REC.files || [];
   const date = $('#r-date').value || today();
   const hint = $('#r-hint').value.trim();
   const key = localStorage.getItem('seogi.gkey');
   const model = localStorage.getItem('seogi.gmodel') || DEFAULT_MODEL;
-  if (!file) return toast('녹음을 하거나 녹음 파일을 선택해 주세요');
+  if (!files.length) return toast('녹음을 하거나 녹음 파일을 선택해 주세요');
   localStorage.setItem('seogi.hint', hint);
   const prog = $('#r-prog');
   const step = (msg) => { if (prog.isConnected) prog.innerHTML = `<div class="spin"></div><span>${esc(msg)}</span>`; };
   const btn = $('[data-act="rec-start"]');
   btn.disabled = true;
   let lock = null;
-  let uploaded = null;
+  const uploads = [];
   try {
     lock = await navigator.wakeLock?.request('screen').catch(() => null);
-    step('1/3 녹음 파일 올리는 중…');
-    uploaded = await gUpload(file, key, (p) => step(`1/3 녹음 파일 올리는 중… ${Math.round(p * 100)}%`));
-    const audio = { file_data: { mime_type: uploaded.mimeType || audioMime(file), file_uri: uploaded.uri } };
-    const dur = await audioDuration(file);
-    const segs = dur > 30 * 60 ? Math.ceil(dur / SEG_SECS) : 1;
     const tr = { text: '', truncated: false };
-    for (let i = 0; i < segs; i++) {
-      const label = `2/3 음성을 글로 옮기는 중…${segs > 1 ? ` (${i + 1}/${segs} 구간)` : ' (가장 오래 걸립니다)'}`;
-      step(label);
-      const range = segs > 1 ? { from: i * SEG_SECS, to: Math.min(dur, (i + 1) * SEG_SECS) } : null;
-      const part = await gGenRetry(key, model, [audio, { text: TRANSCRIBE_PROMPT(hint, range) }], { temperature: 0.1, maxOutputTokens: 65536 }, () => step(label + ' 사용 한도 때문에 1분쯤 기다립니다'));
-      tr.text += part.text.trim() + '\n';
-      tr.truncated = tr.truncated || part.truncated;
+    for (const [fi, file] of files.entries()) {
+      const tag = files.length > 1 ? ` [녹음 ${fi + 1}/${files.length}]` : '';
+      step(`1/3 녹음 파일 올리는 중…${tag}`);
+      const up = await gUpload(file, key, (p) => step(`1/3 녹음 파일 올리는 중…${tag} ${Math.round(p * 100)}%`));
+      uploads.push(up);
+      const audio = { file_data: { mime_type: up.mimeType || audioMime(file), file_uri: up.uri } };
+      const dur = await audioDuration(file);
+      const segs = dur > 30 * 60 ? Math.ceil(dur / SEG_SECS) : 1;
+      if (fi > 0) tr.text += `\n— 녹음이 잠시 끊긴 뒤 이어진 부분 (${fi + 1}번째) —\n`;
+      for (let i = 0; i < segs; i++) {
+        const label = `2/3 음성을 글로 옮기는 중…${tag}${segs > 1 ? ` (${i + 1}/${segs} 구간)` : ' (가장 오래 걸립니다)'}`;
+        step(label);
+        const range = segs > 1 ? { from: i * SEG_SECS, to: Math.min(dur, (i + 1) * SEG_SECS) } : null;
+        const part = await gGenRetry(key, model, [audio, { text: TRANSCRIBE_PROMPT(hint, range) }], { temperature: 0.1, maxOutputTokens: 65536 }, () => step(label + ' 사용 한도 때문에 1분쯤 기다립니다'));
+        tr.text += part.text.trim() + '\n';
+        tr.truncated = tr.truncated || part.truncated;
+      }
     }
     step('3/3 회의록으로 정리하는 중…');
     const mi = await gGenRetry(key, model, [{ text: MINUTES_PROMPT(tr.text, fmtDate(date), hint) }], { temperature: 0.2, maxOutputTokens: 16384, responseMimeType: 'application/json', responseSchema: MINUTES_SCHEMA }, () => step('3/3 회의록으로 정리하는 중… 사용 한도 때문에 1분쯤 기다립니다'));
@@ -548,7 +645,7 @@ async function makeMinutes() {
       name: 'edit',
       doc: {
         date, title: j.title, attendees: j.attendees, keywords: j.keywords || [], summary: j.summary, body: j.body, transcript: tr.text.trim(),
-        note: (tr.truncated ? '녹음이 길어 녹취 뒷부분이 잘렸을 수 있습니다. ' : '') + 'AI가 작성한 초안입니다. 이름과 결정 사항을 확인하고 저장해 주세요.',
+        note: (tr.truncated ? '녹음이 길어 녹취 일부가 잘렸을 수 있습니다. ' : '') + 'AI가 작성한 초안입니다. 이름과 결정 사항을 확인하고 저장해 주세요.',
       },
     };
     render();
@@ -558,7 +655,7 @@ async function makeMinutes() {
     if (btn.isConnected) btn.disabled = false;
   } finally {
     lock?.release?.();
-    if (uploaded?.name) fetch(`${G}/v1beta/${uploaded.name}`, { method: 'DELETE', headers: { 'x-goog-api-key': key } }).catch(() => {});
+    for (const up of uploads) if (up?.name) fetch(`${G}/v1beta/${up.name}`, { method: 'DELETE', headers: { 'x-goog-api-key': key } }).catch(() => {});
   }
 }
 
@@ -890,7 +987,7 @@ function refresh() {
 }
 
 function go(view) {
-  if (REC.mr && view.name !== 'rec') recStop(); // 화면을 떠나면 녹음을 끝내고 보관한다
+  if (REC.on && view.name !== 'rec') recStop(); // 화면을 떠나면 녹음을 끝내고 보관한다
   S.view = view;
   render();
   window.scrollTo(0, 0);
@@ -957,20 +1054,22 @@ const ACT = {
   'rec-pause': recPause,
   'rec-stop': recStop,
   async 'rec-save'() {
-    if (/iPhone|iPad|Android/i.test(navigator.userAgent) && navigator.canShare?.({ files: [REC.file] })) return navigator.share({ files: [REC.file] }).catch(() => {});
-    const a = document.createElement('a');
-    a.href = REC.url;
-    a.download = REC.file.name;
-    a.click();
+    if (/iPhone|iPad|Android/i.test(navigator.userAgent) && navigator.canShare?.({ files: REC.files })) return navigator.share({ files: REC.files }).catch(() => {});
+    for (const [i, f] of REC.files.entries()) {
+      const a = document.createElement('a');
+      a.href = REC.urls[i];
+      a.download = f.name;
+      a.click();
+      await sleep(400);
+    }
   },
   'rec-clear'() {
     if (!confirm('이 녹음을 지울까요? 되돌릴 수 없습니다.')) return;
-    if (REC.url) URL.revokeObjectURL(REC.url);
-    Object.assign(REC, { file: null, url: '', chunks: [], restored: false });
+    REC.urls.forEach((u) => URL.revokeObjectURL(u));
+    Object.assign(REC, { files: null, urls: [], restored: false });
     idbRun('readwrite', (s) => s.clear(), 'rec').catch(() => {});
     recUi();
   },
-  'rec-anyfile'() { const f = $('#r-file'); f.removeAttribute('accept'); f.click(); },
 
   'b-new'() {
     const last = [...S.bulletins].sort(byDateDesc)[0];
