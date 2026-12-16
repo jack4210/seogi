@@ -1,12 +1,16 @@
 import { FIREBASE_CONFIG } from './firebase-config.js';
 import { parseBody, buildDocx } from './docx.js';
 
-const APP_VERSION = 14;
+const APP_VERSION = 15;
 const FB = 'https://www.gstatic.com/firebasejs/10.14.1/';
 const G = 'https://generativelanguage.googleapis.com';
 const DEFAULT_MODEL = 'gemini-flash-latest';
 
 // 아이폰은 accept를 걸면 음성 메모 파일이 흐리게 나와 못 고르는 일이 있어, 안드로이드에서만 건다.
+// 아이폰·아이패드는 작은 글자 칸을 누르면 화면을 확대한다. 이 설정이 있으면 확대하지 않는다(두 손가락 확대와는 별개).
+if (/iPhone|iPad|iPod/.test(navigator.userAgent) || (/Mac/.test(navigator.userAgent) && navigator.maxTouchPoints > 1)) {
+  document.querySelector('meta[name="viewport"]').content += ', maximum-scale=1';
+}
 const IS_ANDROID = /Android/i.test(navigator.userAgent);
 
 const $ = (s, el = document) => el.querySelector(s);
@@ -1120,21 +1124,12 @@ function bulletinPageHtml(b, edit) {
   return `<div class="sheet s-out">${cell}${cover}</div><div class="sheet s-in">${order}${notice}</div>`;
 }
 
-/* 휴대폰·태블릿: 종이 위에 바로 쓰면 글자가 작아 아이폰이 화면을 확대하므로, 큰 입력 칸(form)과 미리보기(page)로 나눈다. */
+/* 휴대폰·태블릿: 종이 위에 바로 쓰거나(page), 묶음별 큰 입력 칸(form)에 쓴다. */
+const inForm = () => !!S.view.phone && S.view.mode === 'form';
 const B_SECS = [['cover', '표지'], ['cell', '셀모임'], ['order', '예배순서'], ['duty', '예배위원'], ['notice', '광고'], ['attend', '출석']];
 const needForm = () => document.documentElement.clientWidth < 1000 || matchMedia('(pointer: coarse)').matches;
 
 const hasText = (v) => (typeof v === 'string' ? !!v.trim() : !!v && typeof v === 'object' && Object.values(v).some(hasText));
-
-function secOf(path, panel) {
-  const k = (path || '').split('.')[0];
-  if (/^duty/.test(k)) return 'duty';
-  if (['attend', 'newcomers', 'cellup'].includes(k)) return 'attend';
-  if (panel?.classList.contains('p-cell')) return 'cell';
-  if (panel?.classList.contains('p-order')) return 'order';
-  if (panel?.classList.contains('p-notice')) return 'notice';
-  return 'cover';
-}
 
 function bulletinFormHtml(b) {
   const sec = S.view.sec;
@@ -1197,17 +1192,28 @@ function resumeDraft() {
     const doc = JSON.parse(localStorage.getItem('seogi.bdraft') || 'null');
     if (!doc || !canEdit() || S.view.name !== 'list') return;
     S.tab = 'bulletin';
-    go({ name: 'bedit', doc: normB(doc), mode: 'form' });
+    go({ name: 'bedit', doc: normB(doc) });
     toast('작성 중이던 주보를 열었습니다');
   } catch { dropDraft(); }
 }
 
-// 종이 칸을 넘쳐 잘리는 쪽이 있으면 미리보기 위에 알린다.
+// 종이 칸을 넘쳐 잘리는 쪽이 있으면 알린다. 편집 단추가 없는 실제 인쇄 모양을 화면 밖에 그려서 잰다.
+let overTimer = 0;
 function checkOverflow() {
+  clearTimeout(overTimer);
   const el = $('#b-over');
   if (!el) return;
+  const b = readBulletin();
+  const box = document.createElement('div');
+  box.className = 'pagewrap export no-print';
+  box.innerHTML = bulletinPageHtml({ ...b, qr: b.qr.map((q) => ({ ...q, img: '' })) }, false);
+  document.body.append(box);
   const names = { 'p-cover': '표지', 'p-cell': '셀모임', 'p-order': '예배순서', 'p-notice': '광고' };
-  const over = $$('#pagewrap .panel').filter((p) => { const end = p.getBoundingClientRect().bottom + 1; return $$('.bf', p).some((el) => el.getBoundingClientRect().bottom > end); }).map((p) => names[[...p.classList].find((c) => names[c])]);
+  const over = $$('.panel', box).filter((p) => {
+    const end = p.getBoundingClientRect().bottom + 1;
+    return $$('.bf', p).some((f) => f.getBoundingClientRect().bottom > end);
+  }).map((p) => names[[...p.classList].find((c) => names[c])]);
+  box.remove();
   el.hidden = !over.length;
   el.textContent = over.length ? `${over.join(', ')} 쪽의 글이 넘쳐 잘립니다. 내용을 줄여 주세요.` : '';
 }
@@ -1218,7 +1224,7 @@ function bulletinEditHtml(b) {
   S.view.mode ??= 'page';
   S.view.sec ??= 'cover';
   const phone = S.view.phone;
-  const form = phone && S.view.mode === 'form';
+  const form = inForm();
   const acts = `<div class="acts no-print">
       <button class="btn" data-act="b-png">${ic('image')}이미지 저장</button>
       <button class="btn" data-act="print">${ic('print')}출력</button>
@@ -1235,9 +1241,9 @@ function bulletinEditHtml(b) {
     ${edit ? `<input id="b-qrfile" type="file" accept="image/*" hidden>` : ''}
     ${phone && !form ? '<div id="b-over" class="notice no-print" hidden></div>' : ''}
     ${form ? `<div id="bform" class="no-print">${bulletinFormHtml(b)}</div>` : ''}
-    <div class="pagewrap${edit && !phone ? ' editing' : ''}${phone ? ' tap' : ''}${form ? ' off' : ''}" id="pagewrap">${bulletinPageHtml(b, edit && !phone)}</div>
+    <div class="pagewrap${edit && !form ? ' editing' : ''}${form ? ' off' : ''}" id="pagewrap">${bulletinPageHtml(b, edit && !form)}</div>
     ${phone ? `<div class="actions no-print"><div class="row">
-      <button class="btn grow" data-act="b-mode" data-arg="${form ? 'page' : 'form'}">${form ? '미리보기' : `${ic('pen')}내용 쓰기`}</button>
+      <button class="btn grow" data-act="b-mode" data-arg="${form ? 'page' : 'form'}">${form ? '주보로 보기' : '칸별로 쓰기'}</button>
       <button class="btn primary grow" data-act="b-save">저장</button>
     </div></div>` : ''}`;
 }
@@ -1252,9 +1258,10 @@ function readBulletin() {
 
 function rerenderPage(edit = canEdit()) {
   const y = window.scrollY;
-  $('#pagewrap').innerHTML = bulletinPageHtml(S.view.doc, edit && !S.view.phone);
+  $('#pagewrap').innerHTML = bulletinPageHtml(S.view.doc, edit && !inForm());
   if ($('#bform')) { $('#bform').innerHTML = bulletinFormHtml(S.view.doc); growAll(); }
   window.scrollTo(0, y);
+  checkOverflow();
 }
 
 // 넓은 화면은 인쇄 모양(가로 두 쪽) 그대로, 좁은 화면은 쪽을 세로로 쌓아 크게 보여 준다.
@@ -1522,7 +1529,7 @@ const ACT = {
   'b-new'() {
     const last = [...S.bulletins].sort(byDateDesc)[0];
     const date = nextSunday();
-    go({ name: 'bedit', doc: { ...normB(last ? structuredClone(last) : {}), id: newId(date), date }, mode: 'form' });
+    go({ name: 'bedit', doc: { ...normB(last ? structuredClone(last) : {}), id: newId(date), date } });
     if (last) toast('지난 주보 내용을 불러왔습니다');
   },
   'b-open'(id) { go({ name: 'bedit', doc: { ...normB(structuredClone(S.bulletins.find((b) => b.id === id))), saved: true } }); },
@@ -1542,7 +1549,7 @@ const ACT = {
   },
   'b-png': bulletinPng,
   'b-add'(list) { readBulletin()[list].push(B_NEW_ITEM[list]()); rerenderPage(); keepDraft();
-    if (S.view.phone) $$(`[data-f^="${list}."]`).find((el) => el.dataset.f.startsWith(`${list}.${S.view.doc[list].length - 1}`))?.focus();
+    if (S.view.phone) $$(inForm() ? `[data-f^="${list}."]` : `#pagewrap [data-p^="${list}."]`).find((el) => (el.dataset.f || el.dataset.p).startsWith(`${list}.${S.view.doc[list].length - 1}`))?.focus();
   },
   'b-mode'(mode) { readBulletin(); S.view.mode = mode; render(); window.scrollTo(0, 0); },
   'b-sec'(sec) { readBulletin(); S.view.sec = sec; render(); window.scrollTo(0, 0); },
@@ -1618,16 +1625,6 @@ async function importBackup(file) {
 
 document.addEventListener('click', (e) => {
   const el = e.target.closest('[data-act]');
-  // 미리보기에서 글자를 누르면 그 칸을 쓰는 화면으로 간다.
-  const paper = !el && S.view.phone && S.view.mode === 'page' && e.target.closest('#pagewrap .panel');
-  if (paper) {
-    const path = e.target.closest('.bf')?.dataset.p;
-    S.view.mode = 'form';
-    ACT['b-sec'](secOf(path, paper));
-    const f = path && $(`[data-f="${path}"]`);
-    if (f) { f.focus(); f.scrollIntoView({ block: 'center' }); }
-    return;
-  }
   if (!el || el.disabled) return;
   const fn = ACT[el.dataset.act];
   if (fn) Promise.resolve(fn(el.dataset.arg)).catch((err) => toast(err.message, 5000));
@@ -1649,6 +1646,8 @@ document.addEventListener('input', (e) => {
   } else if (e.target.dataset?.p) {
     e.target.classList.toggle('is-empty', !e.target.innerText.trim());
     keepDraft();
+    clearTimeout(overTimer);
+    overTimer = setTimeout(checkOverflow, 800);
   }
 });
 document.addEventListener('change', (e) => {
