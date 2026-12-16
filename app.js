@@ -1,6 +1,6 @@
 import { FIREBASE_CONFIG } from './firebase-config.js';
 
-const APP_VERSION = 7;
+const APP_VERSION = 8;
 const FB = 'https://www.gstatic.com/firebasejs/10.14.1/';
 const G = 'https://generativelanguage.googleapis.com';
 const DEFAULT_MODEL = 'gemini-flash-latest';
@@ -663,6 +663,34 @@ const MINUTES_SCHEMA = {
   required: ['title', 'attendees', 'keywords', 'summary', 'body'],
 };
 
+// 진행 막대. 업로드는 실제 전송량으로, AI가 처리하는 동안은 진행률을 알려 주지 않으므로 걸릴 시간을 어림해 천천히 채운다.
+function progressBar(el) {
+  const t0 = Date.now();
+  let from = 0, to = 0, start = t0, expect = 0, shown = 0;
+  el.innerHTML = `<div class="pbar">
+    <div class="pbar-top"><span class="pbar-msg"></span><b class="pbar-pct">0%</b></div>
+    <div class="pbar-track" role="progressbar" aria-valuemin="0" aria-valuemax="100"><i></i></div>
+    <div class="pbar-sub"></div></div>`;
+  const draw = (v) => {
+    shown = Math.max(shown, Math.min(100, v)); // 뒤로 가지 않는다
+    const n = Math.floor(shown);
+    const bar = $('.pbar-track', el);
+    if (!bar) return;
+    bar.firstElementChild.style.width = shown + '%';
+    bar.setAttribute('aria-valuenow', n);
+    $('.pbar-pct', el).textContent = n + '%';
+    $('.pbar-sub', el).textContent = `${mmss(Date.now() - t0)} 지남${expect ? ' · 이 단계의 퍼센트는 예상치입니다' : ''}`;
+  };
+  const tick = () => draw(expect ? from + (to - from) * 0.97 * (1 - Math.exp(-1.6 * (Date.now() - start) / 1000 / expect)) : shown);
+  const timer = setInterval(tick, 500);
+  return {
+    msg(m) { const x = $('.pbar-msg', el); if (x) x.textContent = m; },
+    phase(a, b, sec = 0) { draw(a); from = a; to = b; expect = sec; start = Date.now(); tick(); }, // sec=0이면 at()으로 직접 채운다
+    at(f) { draw(from + (to - from) * f); },
+    stop() { clearInterval(timer); },
+  };
+}
+
 async function makeMinutes() {
   if (REC.on) return toast('먼저 녹음을 끝내 주세요');
   const picked = $('#r-file').files[0];
@@ -676,7 +704,8 @@ async function makeMinutes() {
   if (picked && !picked.size) return toast('파일 내용이 비어 있습니다. 파일 앱에서 먼저 내려받아 주세요', 5000);
   localStorage.setItem('seogi.hint', hint);
   const prog = $('#r-prog');
-  const step = (msg) => { if (prog.isConnected) prog.innerHTML = `<div class="spin"></div><span>${esc(msg)}</span>`; };
+  const bar = progressBar(prog);
+  const step = bar.msg;
   const btn = $('[data-act="rec-start"]');
   btn.disabled = true;
   let lock = null;
@@ -686,12 +715,17 @@ async function makeMinutes() {
     lock = await navigator.wakeLock?.request('screen').catch(() => null);
     const tr = { text: '', truncated: false };
     for (const [fi, file] of files.entries()) {
+      // 전체 막대: 녹음마다 0~90%를 똑같이 나눠 갖고(그중 앞 20%가 업로드), 회의록 정리가 90~100%
+      const f0 = 90 * fi / files.length;
+      const f1 = 90 * (fi + 1) / files.length;
+      const fu = f0 + (f1 - f0) * 0.2;
       const tag = files.length > 1 ? ` [녹음 ${fi + 1}/${files.length}]` : '';
       let audio = null;
       const upload = async () => {
         const label = `1/3 녹음 파일 올리는 중…${tag}`;
         step(label);
-        const up = await gUploadRetry(file, key, (p) => step(`${label} ${Math.round(p * 100)}%`), (w) => step(`${label} ${w}`));
+        bar.phase(f0, fu);
+        const up = await gUploadRetry(file, key, (p) => { step(label); bar.at(p); }, (w) => step(`${label} ${w}`));
         uploads.push(up);
         audio = { file_data: { mime_type: up.mimeType || audioMime(file), file_uri: up.uri } };
       };
@@ -705,6 +739,7 @@ async function makeMinutes() {
           if (!audio) await upload();
           const label = `2/3 음성을 글로 옮기는 중…${tag}${segs > 1 ? ` (${i + 1}/${segs} 구간)` : ' (가장 오래 걸립니다)'}`;
           step(label);
+          bar.phase(fu + (f1 - fu) * i / segs, fu + (f1 - fu) * (i + 1) / segs, Math.min(180, Math.max(25, (dur ? dur / segs : 600) * 0.12)));
           const range = segs > 1 ? { from: i * SEG_SECS, to: Math.min(dur, (i + 1) * SEG_SECS) } : null;
           part = await gGenRetry(key, model, [audio, { text: TRANSCRIBE_PROMPT(hint, range) }], { temperature: 0.1, maxOutputTokens: 65536 }, (w) => step(`${label} — ${w}`));
           trCache.set(ck, part);
@@ -714,6 +749,7 @@ async function makeMinutes() {
       }
     }
     step('3/3 회의록으로 정리하는 중…');
+    bar.phase(90, 100, 25);
     const mi = await gGenRetry(key, model, [{ text: MINUTES_PROMPT(tr.text, fmtDate(date), hint) }], { temperature: 0.2, maxOutputTokens: 16384, responseMimeType: 'application/json', responseSchema: MINUTES_SCHEMA }, (w) => step(`3/3 회의록으로 정리하는 중… — ${w}`));
     let j;
     try { j = JSON.parse(mi.text); } catch { j = { title: '', attendees: '', keywords: [], summary: '', body: mi.text }; }
@@ -730,6 +766,7 @@ async function makeMinutes() {
     if (prog.isConnected) prog.innerHTML = `<div class="err">${esc(e.message)}</div>`;
     if (btn.isConnected) btn.disabled = false;
   } finally {
+    bar.stop();
     lock?.release?.();
     for (const up of uploads) if (up?.name) fetch(`${G}/v1beta/${up.name}`, { method: 'DELETE', headers: { 'x-goog-api-key': key } }).catch(() => {});
   }

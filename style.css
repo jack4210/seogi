@@ -102,6 +102,13 @@ input[type="date"] { min-height: 44px; padding: 0 10px; border: 1px solid var(--
 .prog { display: flex; align-items: center; gap: 10px; min-height: 24px; margin: 12px 0; font-size: 15px; }
 .spin { width: 20px; height: 20px; border: 3px solid var(--main-soft); border-top-color: var(--main); border-radius: 50%; animation: sp 0.9s linear infinite; }
 @keyframes sp { to { transform: rotate(360deg); } }
+.pbar { flex: 1; min-width: 0; background: #fff; border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px; }
+.pbar-top { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; }
+.pbar-msg { font-size: 15px; line-height: 1.45; }
+.pbar-pct { font-size: 26px; line-height: 1.1; color: var(--main); font-variant-numeric: tabular-nums; }
+.pbar-track { height: 12px; margin: 10px 0 8px; border-radius: 99px; background: var(--main-soft); overflow: hidden; }
+.pbar-track i { display: block; height: 100%; width: 0; border-radius: 99px; background: var(--main); transition: width .5s linear; }
+.pbar-sub { font-size: 12.5px; color: var(--sub); }
 .err { color: var(--danger); font-size: 14px; overflow-wrap: anywhere; }
 
 .set { background: #fff; border: 1px solid var(--line); border-radius: 14px; padding: 4px 16px 14px; margin: 12px 0; }
