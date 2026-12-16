@@ -1,7 +1,7 @@
 import { FIREBASE_CONFIG } from './firebase-config.js';
 import { parseBody, buildDocx } from './docx.js';
 
-const APP_VERSION = 13;
+const APP_VERSION = 14;
 const FB = 'https://www.gstatic.com/firebasejs/10.14.1/';
 const G = 'https://generativelanguage.googleapis.com';
 const DEFAULT_MODEL = 'gemini-flash-latest';
@@ -1371,7 +1371,7 @@ function settingsHtml() {
 function render() {
   const main = $('#main');
   $$('.tabs button').forEach((b) => b.classList.toggle('on', b.dataset.arg === S.tab));
-  $('#mode').textContent = !S.cloud ? '이 기기 저장' : S.user ? '서기' : '열람';
+  $('#mode').textContent = !S.cloud ? '' : S.user ? '서기' : '열람';
   const v = S.view;
   let html = '';
   if (S.tab === 'minutes') {
@@ -1398,7 +1398,7 @@ function refresh() {
     $('#mlist').innerHTML = resultsHtml();
     $('#chips').innerHTML = chipsHtml();
     $$('.tabs button').forEach((b) => b.classList.toggle('on', b.dataset.arg === S.tab));
-    $('#mode').textContent = !S.cloud ? '이 기기 저장' : S.user ? '서기' : '열람';
+    $('#mode').textContent = !S.cloud ? '' : S.user ? '서기' : '열람';
     return;
   }
   if (S.tab === 'bulletin' && S.view.name === 'bedit') {
