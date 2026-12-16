@@ -1,9 +1,12 @@
 import { FIREBASE_CONFIG } from './firebase-config.js';
 
-const APP_VERSION = 5;
+const APP_VERSION = 6;
 const FB = 'https://www.gstatic.com/firebasejs/10.14.1/';
 const G = 'https://generativelanguage.googleapis.com';
 const DEFAULT_MODEL = 'gemini-flash-latest';
+
+// 아이폰은 accept를 걸면 음성 메모 파일이 흐리게 나와 못 고르는 일이 있어, 안드로이드에서만 건다.
+const IS_ANDROID = /Android/i.test(navigator.userAgent);
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
@@ -269,10 +272,10 @@ function recHtml() {
     <h2 class="vt">녹음으로 회의록 작성</h2>
     ${hasKey ? '' : `<div class="notice">먼저 <b>설정</b>에서 Gemini API 키를 입력해 주세요.</div>`}
     <div id="rec-box" class="recbox"></div>
-    <label>또는 녹음 파일 선택<input id="r-file" type="file" accept="audio/*"></label>
-    <p class="help">갤럭시: 파일 선택 → ‘음성 녹음’을 고르면 녹음 목록이 열립니다.<br>
-      아이폰: 음성 메모 앱에서 녹음의 ⋯ → ‘파일에 저장’을 한 뒤 여기서 선택합니다.<br>
-      <button class="linkbtn" data-act="rec-anyfile">파일이 안 보이면 모든 파일에서 고르기</button></p>
+    <label>또는 녹음 파일 선택<input id="r-file" type="file"${IS_ANDROID ? ' accept="audio/*"' : ''}></label>
+    <p class="help">${IS_ANDROID
+      ? `파일 선택 → ‘음성 녹음’을 고르면 녹음 목록이 열립니다.<br><button class="linkbtn" data-act="rec-anyfile">파일이 안 보이면 모든 파일에서 고르기</button>`
+      : '아이폰: 음성 메모에서 공유 → ‘파일에 저장’을 한 뒤, 여기서 파일 선택 → ‘파일 선택’ → ‘최근 항목’에서 고릅니다.'}</p>
     <label>회의 날짜<input id="r-date" type="date" value="${today()}"></label>
     <label>참고 정보 <small>참석자 이름, 자주 나오는 고유명사를 적어 두면 더 정확합니다</small>
       <textarea id="r-hint" rows="3" placeholder="예: 참석 - 김○○ 목사님, 이○○ 회장, 박○○ 서기 / 겨울수련회, 새가족반">${esc(localStorage.getItem('seogi.hint') || '')}</textarea></label>
@@ -480,7 +483,7 @@ async function gErr(r) {
 
 function audioMime(file) {
   const ext = file.name.split('.').pop().toLowerCase();
-  const map = { m4a: 'audio/mp4', mp4: 'video/mp4', mp3: 'audio/mp3', wav: 'audio/wav', aac: 'audio/aac', ogg: 'audio/ogg', flac: 'audio/flac', aiff: 'audio/aiff', webm: 'audio/webm', weba: 'audio/webm', '3gp': 'video/3gpp', amr: 'audio/amr' };
+  const map = { m4a: 'audio/mp4', qta: 'video/quicktime', mov: 'video/quicktime', mp4: 'video/mp4', mp3: 'audio/mp3', wav: 'audio/wav', aac: 'audio/aac', ogg: 'audio/ogg', flac: 'audio/flac', aiff: 'audio/aiff', webm: 'audio/webm', weba: 'audio/webm', '3gp': 'video/3gpp', amr: 'audio/amr' };
   return map[ext] || file.type || 'audio/mp3';
 }
 
@@ -609,6 +612,8 @@ async function makeMinutes() {
   const key = localStorage.getItem('seogi.gkey');
   const model = localStorage.getItem('seogi.gmodel') || DEFAULT_MODEL;
   if (!files.length) return toast('녹음을 하거나 녹음 파일을 선택해 주세요');
+  if (picked && !/^(audio|video)\//.test(audioMime(picked))) return toast('녹음 파일이 아닌 것 같습니다: ' + picked.name, 5000);
+  if (picked && !picked.size) return toast('파일 내용이 비어 있습니다. 파일 앱에서 먼저 내려받아 주세요', 5000);
   localStorage.setItem('seogi.hint', hint);
   const prog = $('#r-prog');
   const step = (msg) => { if (prog.isConnected) prog.innerHTML = `<div class="spin"></div><span>${esc(msg)}</span>`; };
