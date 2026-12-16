@@ -1,7 +1,7 @@
 import { FIREBASE_CONFIG } from './firebase-config.js';
 import { parseBody, buildDocx } from './docx.js';
 
-const APP_VERSION = 12;
+const APP_VERSION = 13;
 const FB = 'https://www.gstatic.com/firebasejs/10.14.1/';
 const G = 'https://generativelanguage.googleapis.com';
 const DEFAULT_MODEL = 'gemini-flash-latest';
@@ -1120,22 +1120,126 @@ function bulletinPageHtml(b, edit) {
   return `<div class="sheet s-out">${cell}${cover}</div><div class="sheet s-in">${order}${notice}</div>`;
 }
 
+/* 휴대폰·태블릿: 종이 위에 바로 쓰면 글자가 작아 아이폰이 화면을 확대하므로, 큰 입력 칸(form)과 미리보기(page)로 나눈다. */
+const B_SECS = [['cover', '표지'], ['cell', '셀모임'], ['order', '예배순서'], ['duty', '예배위원'], ['notice', '광고'], ['attend', '출석']];
+const needForm = () => document.documentElement.clientWidth < 1000 || matchMedia('(pointer: coarse)').matches;
+
+const hasText = (v) => (typeof v === 'string' ? !!v.trim() : !!v && typeof v === 'object' && Object.values(v).some(hasText));
+
+function secOf(path, panel) {
+  const k = (path || '').split('.')[0];
+  if (/^duty/.test(k)) return 'duty';
+  if (['attend', 'newcomers', 'cellup'].includes(k)) return 'attend';
+  if (panel?.classList.contains('p-cell')) return 'cell';
+  if (panel?.classList.contains('p-order')) return 'order';
+  if (panel?.classList.contains('p-notice')) return 'notice';
+  return 'cover';
+}
+
+function bulletinFormHtml(b) {
+  const sec = S.view.sec;
+  const I = (path, label, rows = 1, bare = false) => `<label>${bare ? '' : esc(label)}<textarea class="auto"${bare ? ` aria-label="${esc(label)}"` : ''} rows="${rows}" data-f="${path}">${esc(getPath(b, path) ?? '')}</textarea></label>`;
+  const rm = (path) => `<button class="btn ghost danger xbtn" data-act="b-rm" data-arg="${path}" aria-label="삭제">${ic('trash')}</button>`;
+  const add = (list, label) => `<button class="btn wide-btn" data-act="b-add" data-arg="${list}">${ic('plus')}${label}</button>`;
+  const item = (title, path, inner, tool = '') => `<section class="sec"><div class="itemh"><h3>${esc(title)}</h3>${tool}${rm(path)}</div>${inner}</section>`;
+  const html = {
+    cover: () => `<section class="sec">${I('series', '주제')}${I('verse', '말씀 구절', 3)}${I('coverSub', '예배 이름')}</section>
+      <section class="sec">${I('contacts', '연락처', 2)}${I('place', '장소와 시간')}${I('org', '부서 이름')}</section>
+      <section class="sec"><h3>QR</h3>${b.qr.map((q, i) => `<div class="qrrow">
+        <button class="qrbtn" data-act="b-qr" data-arg="${i}" aria-label="QR 이미지 바꾸기">${q.img ? `<img src="${esc(q.img)}" alt="">` : ic('image')}</button>${I(`qr.${i}.label`, '이름')}</div>`).join('')}</section>`,
+    cell: () => `<section class="sec">${I('cellTitle', '말씀 제목과 본문', 2)}</section>
+      ${b.cell.map((_, i) => item(`나눔 ${i + 1}`, `cell.${i}`, I(`cell.${i}.h`, '제목') + I(`cell.${i}.t`, '내용', 4))).join('')}
+      ${add('cell', '나눔 추가')}`,
+    order: () => `${b.order.map((r, i) => item(r.label.replace(/\s+/g, ' ').trim() || `순서 ${i + 1}`, `order.${i}`, `<div class="duo">${I(`order.${i}.label`, '순서')}${I(`order.${i}.who`, '담당')}${I(`order.${i}.mid`, '가운데 글')}${I(`order.${i}.whoSub`, '담당 아래 글')}</div>`)).join('')}
+      ${add('order', '순서 추가')}`,
+    duty: () => `${b.duty.map((r, i) => item(r.date || `${i + 1}주차`, `duty.${i}`,
+      r.merged ? I(`duty.${i}.date`, '날짜') + I(`duty.${i}.cells.0`, '내용')
+        : `<div class="duo">${I(`duty.${i}.date`, '날짜')}${r.cells.map((_, j) => I(`duty.${i}.cells.${j}`, b.dutyHead[j] || `칸 ${j + 1}`)).join('')}</div>`,
+      `<button class="btn sm" data-act="b-merge" data-arg="${i}">${r.merged ? '칸 나누기' : '한 칸으로'}</button>`)).join('')}
+      ${add('duty', '주차 추가')}
+      <section class="sec"><h3>맡은 일 이름</h3><div class="duo">${b.dutyHead.map((_, i) => I(`dutyHead.${i}`, `맡은 일 ${i + 1}`, 1, true)).join('')}</div></section>`,
+    notice: () => `${b.notices.map((_, i) => item(`광고 ${i + 1}`, `notices.${i}`, I(`notices.${i}.h`, '제목') + I(`notices.${i}.t`, '내용', 3))).join('')}
+      ${add('notices', '광고 추가')}
+      <section class="sec">${I('noticeIntro', '인사말', 2)}${I('timeLine', '예배 시간')}</section>`,
+    attend: () => `<section class="sec">${I('attend', '출석 인원')}</section>
+      <section class="sec"><h3>새가족</h3>${b.newcomers.map((_, i) => `<div class="linerow">${I(`newcomers.${i}.0`, '이름')}${I(`newcomers.${i}.1`, '지역')}${rm(`newcomers.${i}`)}</div>`).join('')}${add('newcomers', '새가족 추가')}</section>
+      <section class="sec"><h3>셀 등반</h3>${b.cellup.map((_, i) => `<div class="linerow bare">${I(`cellup.${i}`, `셀 등반 ${i + 1}`, 1, true)}${rm(`cellup.${i}`)}</div>`).join('')}${add('cellup', '셀 등반 추가')}</section>`,
+  }[sec]();
+  return `<nav class="secnav">${B_SECS.map(([k, n]) => `<button class="${k === sec ? 'on' : ''}" data-act="b-sec" data-arg="${k}">${n}</button>`).join('')}</nav>${html}`;
+}
+
+// 입력한 만큼 칸을 늘린다. 높이를 다시 재는 동안 화면이 밀리지 않게 위치를 지킨다.
+function growAll(els = $$('textarea.auto')) {
+  const y = window.scrollY;
+  for (const el of els) { el.style.height = 'auto'; el.style.height = `${el.scrollHeight + 2}px`; }
+  if (window.scrollY !== y) window.scrollTo(0, y);
+}
+
+// 쓰던 주보를 기기에 남겨 두었다가, 저장 전에 앱이 꺼지면 다시 연다.
+let draftTimer = 0;
+function keepDraft() {
+  clearTimeout(draftTimer);
+  draftTimer = setTimeout(flushDraft, 400);
+}
+function flushDraft() {
+  clearTimeout(draftTimer);
+  draftTimer = 0;
+  if (S.view.name !== 'bedit' || !canEdit()) return;
+  try { localStorage.setItem('seogi.bdraft', JSON.stringify(readBulletin())); } catch { /* 저장 공간 부족: 화면의 내용은 그대로 */ }
+}
+function dropDraft() {
+  clearTimeout(draftTimer);
+  draftTimer = 0;
+  localStorage.removeItem('seogi.bdraft');
+}
+function resumeDraft() {
+  try {
+    const doc = JSON.parse(localStorage.getItem('seogi.bdraft') || 'null');
+    if (!doc || !canEdit() || S.view.name !== 'list') return;
+    S.tab = 'bulletin';
+    go({ name: 'bedit', doc: normB(doc), mode: 'form' });
+    toast('작성 중이던 주보를 열었습니다');
+  } catch { dropDraft(); }
+}
+
+// 종이 칸을 넘쳐 잘리는 쪽이 있으면 미리보기 위에 알린다.
+function checkOverflow() {
+  const el = $('#b-over');
+  if (!el) return;
+  const names = { 'p-cover': '표지', 'p-cell': '셀모임', 'p-order': '예배순서', 'p-notice': '광고' };
+  const over = $$('#pagewrap .panel').filter((p) => { const end = p.getBoundingClientRect().bottom + 1; return $$('.bf', p).some((el) => el.getBoundingClientRect().bottom > end); }).map((p) => names[[...p.classList].find((c) => names[c])]);
+  el.hidden = !over.length;
+  el.textContent = over.length ? `${over.join(', ')} 쪽의 글이 넘쳐 잘립니다. 내용을 줄여 주세요.` : '';
+}
+
 function bulletinEditHtml(b) {
   const edit = canEdit();
+  S.view.phone ??= edit && needForm();
+  S.view.mode ??= 'page';
+  S.view.sec ??= 'cover';
+  const phone = S.view.phone;
+  const form = phone && S.view.mode === 'form';
+  const acts = `<div class="acts no-print">
+      <button class="btn" data-act="b-png">${ic('image')}이미지 저장</button>
+      <button class="btn" data-act="print">${ic('print')}출력</button>
+      ${edit && b.saved ? `<button class="btn danger" data-act="b-del">${ic('trash')}삭제</button>` : ''}
+    </div>`;
   return `
     <div class="bar no-print">
       <button class="btn ghost" data-act="back">${ic('back')}목록</button>
       <span class="grow"></span>
-      ${edit ? `<input id="b-date" type="date" aria-label="주보 날짜" value="${esc(b.date)}">
-      <button class="btn primary" data-act="b-save">저장</button>` : ''}
+      ${edit ? `<input id="b-date" type="date" aria-label="주보 날짜" value="${esc(b.date)}">` : ''}
+      ${edit && !phone ? '<button class="btn primary" data-act="b-save">저장</button>' : ''}
     </div>
-    <div class="acts no-print">
-      <button class="btn" data-act="b-png">${ic('image')}이미지 저장</button>
-      <button class="btn" data-act="print">${ic('print')}출력</button>
-      ${edit && b.saved ? `<button class="btn danger" data-act="b-del">${ic('trash')}삭제</button>` : ''}
-    </div>
+    ${form ? '' : acts}
     ${edit ? `<input id="b-qrfile" type="file" accept="image/*" hidden>` : ''}
-    <div class="pagewrap${edit ? ' editing' : ''}" id="pagewrap">${bulletinPageHtml(b, edit)}</div>`;
+    ${phone && !form ? '<div id="b-over" class="notice no-print" hidden></div>' : ''}
+    ${form ? `<div id="bform" class="no-print">${bulletinFormHtml(b)}</div>` : ''}
+    <div class="pagewrap${edit && !phone ? ' editing' : ''}${phone ? ' tap' : ''}${form ? ' off' : ''}" id="pagewrap">${bulletinPageHtml(b, edit && !phone)}</div>
+    ${phone ? `<div class="actions no-print"><div class="row">
+      <button class="btn grow" data-act="b-mode" data-arg="${form ? 'page' : 'form'}">${form ? '미리보기' : `${ic('pen')}내용 쓰기`}</button>
+      <button class="btn primary grow" data-act="b-save">저장</button>
+    </div></div>` : ''}`;
 }
 
 // 화면에 적힌 내용을 주보 자료로 옮긴다.
@@ -1148,7 +1252,8 @@ function readBulletin() {
 
 function rerenderPage(edit = canEdit()) {
   const y = window.scrollY;
-  $('#pagewrap').innerHTML = bulletinPageHtml(S.view.doc, edit);
+  $('#pagewrap').innerHTML = bulletinPageHtml(S.view.doc, edit && !S.view.phone);
+  if ($('#bform')) { $('#bform').innerHTML = bulletinFormHtml(S.view.doc); growAll(); }
   window.scrollTo(0, y);
 }
 
@@ -1176,6 +1281,7 @@ async function qrPicked(file) {
   URL.revokeObjectURL(img.src);
   readBulletin().qr[qrPicked.i].img = c.toDataURL('image/png');
   rerenderPage();
+  keepDraft();
 }
 
 async function bulletinPng() {
@@ -1279,8 +1385,9 @@ function render() {
     html = settingsHtml();
   }
   main.innerHTML = html;
-  main.classList.toggle('wide', v.name === 'bedit');
+  main.classList.toggle('wide', v.name === 'bedit' && !v.phone);
   fitPage();
+  if (v.name === 'bedit') { growAll(); checkOverflow(); document.fonts?.ready.then(checkOverflow); }
   if (v.name === 'rec') { if (v.text) draftChanged(); else { recUi(); recRestore(); } }
 }
 
@@ -1333,11 +1440,13 @@ async function giveFile(file) {
 const ACT = {
   tab(t) {
     if (isEditing() && !confirm('작성 중인 내용이 저장되지 않습니다. 이동할까요?')) return;
+    if (S.view.name === 'bedit') dropDraft();
     S.tab = t;
     go({ name: 'list' });
   },
   back() {
     if (S.view.name === 'bedit' && canEdit() && !confirm('저장하지 않은 내용은 사라집니다. 목록으로 갈까요?')) return;
+    if (S.view.name === 'bedit') dropDraft();
     go({ name: 'list' });
   },
   print() { window.print(); },
@@ -1413,8 +1522,8 @@ const ACT = {
   'b-new'() {
     const last = [...S.bulletins].sort(byDateDesc)[0];
     const date = nextSunday();
-    go({ name: 'bedit', doc: { ...normB(last ? structuredClone(last) : {}), id: newId(date), date } });
-    if (last) toast('지난 주보 내용을 불러왔습니다. 바뀐 곳만 고쳐 주세요', 4000);
+    go({ name: 'bedit', doc: { ...normB(last ? structuredClone(last) : {}), id: newId(date), date }, mode: 'form' });
+    if (last) toast('지난 주보 내용을 불러왔습니다');
   },
   'b-open'(id) { go({ name: 'bedit', doc: { ...normB(structuredClone(S.bulletins.find((b) => b.id === id))), saved: true } }); },
   async 'b-save'() {
@@ -1422,23 +1531,30 @@ const ACT = {
     try {
       await saveDoc('bulletins', b);
       S.view.doc.saved = true;
+      dropDraft();
       toast('저장했습니다');
       render();
     } catch (e) { toast('저장 실패: ' + e.message, 5000); }
   },
   async 'b-del'() {
     if (!confirm('이 주보를 삭제할까요? 되돌릴 수 없습니다.')) return;
-    try { await removeDoc('bulletins', S.view.doc.id); go({ name: 'list' }); toast('삭제했습니다'); } catch (e) { toast('삭제 실패: ' + e.message, 5000); }
+    try { await removeDoc('bulletins', S.view.doc.id); dropDraft(); go({ name: 'list' }); toast('삭제했습니다'); } catch (e) { toast('삭제 실패: ' + e.message, 5000); }
   },
   'b-png': bulletinPng,
-  'b-add'(list) { readBulletin()[list].push(B_NEW_ITEM[list]()); rerenderPage(); },
+  'b-add'(list) { readBulletin()[list].push(B_NEW_ITEM[list]()); rerenderPage(); keepDraft();
+    if (S.view.phone) $$(`[data-f^="${list}."]`).find((el) => el.dataset.f.startsWith(`${list}.${S.view.doc[list].length - 1}`))?.focus();
+  },
+  'b-mode'(mode) { readBulletin(); S.view.mode = mode; render(); window.scrollTo(0, 0); },
+  'b-sec'(sec) { readBulletin(); S.view.sec = sec; render(); window.scrollTo(0, 0); },
   'b-rm'(path) {
     const ks = path.split('.');
     const i = Number(ks.pop());
+    if (S.view.phone && hasText(getPath(S.view.doc, path)) && !confirm('삭제할까요?')) return;
     getPath(readBulletin(), ks.join('.')).splice(i, 1);
     rerenderPage();
+    keepDraft();
   },
-  'b-merge'(i) { const r = readBulletin().duty[i]; r.merged = !r.merged; rerenderPage(); },
+  'b-merge'(i) { const r = readBulletin().duty[i]; r.merged = !r.merged; rerenderPage(); keepDraft(); },
   'b-qr'(i) { qrPicked.i = Number(i); $('#b-qrfile').click(); },
 
   async login() {
@@ -1502,6 +1618,16 @@ async function importBackup(file) {
 
 document.addEventListener('click', (e) => {
   const el = e.target.closest('[data-act]');
+  // 미리보기에서 글자를 누르면 그 칸을 쓰는 화면으로 간다.
+  const paper = !el && S.view.phone && S.view.mode === 'page' && e.target.closest('#pagewrap .panel');
+  if (paper) {
+    const path = e.target.closest('.bf')?.dataset.p;
+    S.view.mode = 'form';
+    ACT['b-sec'](secOf(path, paper));
+    const f = path && $(`[data-f="${path}"]`);
+    if (f) { f.focus(); f.scrollIntoView({ block: 'center' }); }
+    return;
+  }
   if (!el || el.disabled) return;
   const fn = ACT[el.dataset.act];
   if (fn) Promise.resolve(fn(el.dataset.arg)).catch((err) => toast(err.message, 5000));
@@ -1515,8 +1641,14 @@ document.addEventListener('input', (e) => {
     draftChanged();
   } else if (e.target.id === 'b-date') {
     $$('.b-datetxt').forEach((el) => { el.textContent = fmtDot(e.target.value); });
+    keepDraft();
+  } else if (e.target.dataset?.f) {
+    setPath(S.view.doc, e.target.dataset.f, e.target.value);
+    growAll([e.target]);
+    keepDraft();
   } else if (e.target.dataset?.p) {
     e.target.classList.toggle('is-empty', !e.target.innerText.trim());
+    keepDraft();
   }
 });
 document.addEventListener('change', (e) => {
@@ -1530,6 +1662,8 @@ document.addEventListener('change', (e) => {
 window.addEventListener('beforeprint', () => { if (S.view.name === 'bedit' && canEdit()) { readBulletin(); rerenderPage(false); } });
 window.addEventListener('afterprint', () => { if (S.view.name === 'bedit' && canEdit()) rerenderPage(true); });
 window.addEventListener('resize', fitPage);
+window.addEventListener('pagehide', () => { if (draftTimer) flushDraft(); });
+document.addEventListener('visibilitychange', () => { if (draftTimer && document.hidden) flushDraft(); });
 window.addEventListener('beforeunload', (e) => { if (isEditing()) e.preventDefault(); });
 
 async function start() {
@@ -1542,7 +1676,7 @@ async function start() {
   render();
   try {
     if (S.cloud) await initCloud();
-    else { await loadLocal(); render(); }
+    else { await loadLocal(); render(); resumeDraft(); }
   } catch (e) {
     toast('자료를 불러오지 못했습니다: ' + e.message, 6000);
   }
