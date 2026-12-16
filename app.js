@@ -1,6 +1,6 @@
 import { FIREBASE_CONFIG } from './firebase-config.js';
 
-const APP_VERSION = 6;
+const APP_VERSION = 7;
 const FB = 'https://www.gstatic.com/firebasejs/10.14.1/';
 const G = 'https://generativelanguage.googleapis.com';
 const DEFAULT_MODEL = 'gemini-flash-latest';
@@ -478,6 +478,7 @@ async function gErr(r) {
   try { msg = (await r.json()).error?.message || ''; } catch { /* 본문 없음 */ }
   if (r.status === 429) return '무료 사용 한도를 넘었습니다. 잠시 뒤 다시 시도해 주세요. ' + msg;
   if (r.status === 400 && /API key/i.test(msg)) return 'API 키가 올바르지 않습니다.';
+  if (r.status >= 500) return `지금 Gemini 서버가 붐빕니다 (${r.status}). 5~10분 뒤 ‘회의록 만들기’를 다시 눌러 주세요. 이미 글로 옮긴 부분은 이어서 진행합니다.`;
   return `AI 요청 실패 (${r.status}) ${msg}`;
 }
 
@@ -500,7 +501,7 @@ async function gUpload(file, key, onProg) {
     },
     body: JSON.stringify({ file: { display_name: 'meeting-audio' } }),
   });
-  if (!start.ok) throw new Error(await gErr(start));
+  if (!start.ok) throw Object.assign(new Error(await gErr(start)), { status: start.status });
   const url = start.headers.get('x-goog-upload-url');
   if (!url) throw new Error('업로드 주소를 받지 못했습니다.');
   const info = await new Promise((res, rej) => {
@@ -510,10 +511,10 @@ async function gUpload(file, key, onProg) {
     x.setRequestHeader('X-Goog-Upload-Command', 'upload, finalize');
     x.upload.onprogress = (e) => e.lengthComputable && onProg(e.loaded / e.total);
     x.onload = () => {
-      if (x.status >= 300) return rej(new Error(`업로드 실패 (${x.status})`));
+      if (x.status >= 300) return rej(Object.assign(new Error(`업로드 실패 (${x.status})`), { status: x.status }));
       try { res(JSON.parse(x.responseText)); } catch { rej(new Error('업로드 응답을 읽지 못했습니다.')); }
     };
-    x.onerror = () => rej(new Error('업로드 중 연결이 끊겼습니다.'));
+    x.onerror = () => rej(Object.assign(new Error('업로드 중 연결이 끊겼습니다.'), { status: 0 }));
     x.send(file);
   });
   let f = info.file;
@@ -540,16 +541,75 @@ async function gGen(key, model, parts, cfg) {
   return { text, truncated: c.finishReason === 'MAX_TOKENS' };
 }
 
-// 무료 한도(분당 사용량)에 걸리면 1분쯤 기다렸다가 다시 시도한다.
+// 잠깐 기다리면 풀리는 오류: 서버 혼잡(5xx), 연결 끊김(status 없음/0)
+const isBusy = (e) => e.status >= 500 || e.status === 0 || e instanceof TypeError;
+
+// 고른 모델이 계속 붐빌 때 대신 쓸 모델들. 이름이 자주 바뀌므로 이 키로 쓸 수 있는 목록을 받아 고른다.
+async function otherModels(key, model) {
+  try {
+    const r = await fetch(`${G}/v1beta/models?pageSize=1000`, { headers: { 'x-goog-api-key': key } });
+    if (!r.ok) return [];
+    const ver = (n) => parseFloat(n.split('-')[1]) || 0;
+    return ((await r.json()).models || [])
+      .filter((m) => (m.supportedGenerationMethods || []).includes('generateContent'))
+      .map((m) => m.name.replace('models/', ''))
+      .filter((n) => /^gemini-[\d.]+-flash(-lite)?$/.test(n) && n !== model)
+      .sort((a, b) => a.includes('lite') - b.includes('lite') || ver(b) - ver(a))
+      .slice(0, 4);
+  } catch { return []; }
+}
+
+let workingModel = ''; // 이번 작업에서 실제로 응답한 모델(다음 구간은 여기부터 시도)
+
+// 붐비면 5·15·30초, 사용 한도면 65초 기다려 다시 시도하고, 그래도 안 되면 다른 모델로 넘어간다.
 async function gGenRetry(key, model, parts, cfg, onWait) {
+  const queue = [workingModel || model];
+  let listed = false;
+  let firstErr = null;
+  while (queue.length) {
+    const m = queue.shift();
+    for (let busy = 0, quota = 0; ;) {
+      try {
+        const out = await gGen(key, m, parts, cfg);
+        workingModel = m;
+        return out;
+      } catch (e) {
+        firstErr = firstErr || e;
+        const tries = listed ? 1 : 3;
+        if (isBusy(e) && busy < tries) {
+          const sec = [5, 15, 30][busy++];
+          onWait(`서버가 붐벼 ${sec}초 뒤 다시 시도합니다`);
+          await sleep(sec * 1000);
+        } else if (e.status === 429 && quota < (listed ? 0 : 2)) {
+          quota++;
+          onWait('사용 한도 때문에 1분쯤 기다립니다');
+          await sleep(65000);
+        } else if (isBusy(e) || e.status === 429 || e.status === 404) {
+          break; // 다음 모델로
+        } else throw e;
+      }
+    }
+    if (!listed) {
+      listed = true;
+      queue.push(...await otherModels(key, m));
+    }
+    if (queue.length) onWait('다른 Gemini 모델로 바꿔 시도합니다');
+  }
+  throw firstErr instanceof TypeError ? new Error('인터넷 연결이 끊겼습니다. 화면을 켜 둔 채 다시 눌러 주세요. 이미 글로 옮긴 부분은 이어서 진행합니다.') : firstErr;
+}
+
+async function gUploadRetry(file, key, onProg, onWait) {
   for (let i = 0; ; i++) {
-    try { return await gGen(key, model, parts, cfg); } catch (e) {
-      if (e.status !== 429 || i >= 3) throw e;
-      onWait();
-      await sleep(65000);
+    try { return await gUpload(file, key, onProg); } catch (e) {
+      if (!isBusy(e) || i >= 2) throw e;
+      onWait(`다시 시도하는 중 (${i + 2}번째)`);
+      await sleep(5000 * (i + 1));
     }
   }
 }
+
+// 글로 옮긴 구간을 앱이 열려 있는 동안 기억해, 실패 뒤 다시 눌러도 처음부터 하지 않는다.
+const trCache = new Map();
 
 // 녹음 길이(초). 알 수 없으면 0.
 function audioDuration(file) {
@@ -621,29 +681,40 @@ async function makeMinutes() {
   btn.disabled = true;
   let lock = null;
   const uploads = [];
+  workingModel = '';
   try {
     lock = await navigator.wakeLock?.request('screen').catch(() => null);
     const tr = { text: '', truncated: false };
     for (const [fi, file] of files.entries()) {
       const tag = files.length > 1 ? ` [녹음 ${fi + 1}/${files.length}]` : '';
-      step(`1/3 녹음 파일 올리는 중…${tag}`);
-      const up = await gUpload(file, key, (p) => step(`1/3 녹음 파일 올리는 중…${tag} ${Math.round(p * 100)}%`));
-      uploads.push(up);
-      const audio = { file_data: { mime_type: up.mimeType || audioMime(file), file_uri: up.uri } };
+      let audio = null;
+      const upload = async () => {
+        const label = `1/3 녹음 파일 올리는 중…${tag}`;
+        step(label);
+        const up = await gUploadRetry(file, key, (p) => step(`${label} ${Math.round(p * 100)}%`), (w) => step(`${label} ${w}`));
+        uploads.push(up);
+        audio = { file_data: { mime_type: up.mimeType || audioMime(file), file_uri: up.uri } };
+      };
       const dur = await audioDuration(file);
       const segs = dur > 30 * 60 ? Math.ceil(dur / SEG_SECS) : 1;
       if (fi > 0) tr.text += `\n— 녹음이 잠시 끊긴 뒤 이어진 부분 (${fi + 1}번째) —\n`;
       for (let i = 0; i < segs; i++) {
-        const label = `2/3 음성을 글로 옮기는 중…${tag}${segs > 1 ? ` (${i + 1}/${segs} 구간)` : ' (가장 오래 걸립니다)'}`;
-        step(label);
-        const range = segs > 1 ? { from: i * SEG_SECS, to: Math.min(dur, (i + 1) * SEG_SECS) } : null;
-        const part = await gGenRetry(key, model, [audio, { text: TRANSCRIBE_PROMPT(hint, range) }], { temperature: 0.1, maxOutputTokens: 65536 }, () => step(label + ' 사용 한도 때문에 1분쯤 기다립니다'));
+        const ck = [file.name, file.size, file.lastModified, i, segs, hint].join('|');
+        let part = trCache.get(ck);
+        if (!part) {
+          if (!audio) await upload();
+          const label = `2/3 음성을 글로 옮기는 중…${tag}${segs > 1 ? ` (${i + 1}/${segs} 구간)` : ' (가장 오래 걸립니다)'}`;
+          step(label);
+          const range = segs > 1 ? { from: i * SEG_SECS, to: Math.min(dur, (i + 1) * SEG_SECS) } : null;
+          part = await gGenRetry(key, model, [audio, { text: TRANSCRIBE_PROMPT(hint, range) }], { temperature: 0.1, maxOutputTokens: 65536 }, (w) => step(`${label} — ${w}`));
+          trCache.set(ck, part);
+        }
         tr.text += part.text.trim() + '\n';
         tr.truncated = tr.truncated || part.truncated;
       }
     }
     step('3/3 회의록으로 정리하는 중…');
-    const mi = await gGenRetry(key, model, [{ text: MINUTES_PROMPT(tr.text, fmtDate(date), hint) }], { temperature: 0.2, maxOutputTokens: 16384, responseMimeType: 'application/json', responseSchema: MINUTES_SCHEMA }, () => step('3/3 회의록으로 정리하는 중… 사용 한도 때문에 1분쯤 기다립니다'));
+    const mi = await gGenRetry(key, model, [{ text: MINUTES_PROMPT(tr.text, fmtDate(date), hint) }], { temperature: 0.2, maxOutputTokens: 16384, responseMimeType: 'application/json', responseSchema: MINUTES_SCHEMA }, (w) => step(`3/3 회의록으로 정리하는 중… — ${w}`));
     let j;
     try { j = JSON.parse(mi.text); } catch { j = { title: '', attendees: '', keywords: [], summary: '', body: mi.text }; }
     S.view = {

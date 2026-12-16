@@ -1,5 +1,5 @@
 // 오프라인에서도 열리도록 앱 파일을 캐시한다. 온라인일 때는 항상 최신 파일을 받아 캐시를 갱신한다.
-const CACHE = 'seogi-v6';
+const CACHE = 'seogi-v7';
 const ASSETS = ['./', 'index.html', 'style.css', 'app.js', 'firebase-config.js', 'html2canvas.min.js', 'manifest.webmanifest', 'icon-180.png', 'icon-512.png'];
 
 self.addEventListener('install', (e) => {
