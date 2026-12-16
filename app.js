@@ -1,7 +1,7 @@
 import { FIREBASE_CONFIG } from './firebase-config.js';
 import { parseBody, buildDocx } from './docx.js';
 
-const APP_VERSION = 11;
+const APP_VERSION = 12;
 const FB = 'https://www.gstatic.com/firebasejs/10.14.1/';
 const G = 'https://generativelanguage.googleapis.com';
 const DEFAULT_MODEL = 'gemini-flash-latest';
@@ -12,6 +12,21 @@ const IS_ANDROID = /Android/i.test(navigator.userAgent);
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+// 선 아이콘(24×24)
+const ICONS = {
+  back: '<path d="M15 5l-7 7 7 7"/>',
+  paste: '<rect x="5" y="5" width="14" height="16" rx="2.5"/><path d="M9 5V3.5h6V5M9 11h6M9 15h4"/>',
+  mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/>',
+  pen: '<path d="M4 20l1-4.5L16 4.5l3.5 3.5L8.5 19z"/><path d="M13.5 7l3.5 3.5"/>',
+  copy: '<rect x="8.5" y="8.5" width="12" height="12" rx="2.5"/><path d="M15.5 8.5v-3a2 2 0 0 0-2-2h-8a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h3"/>',
+  print: '<path d="M7 8V3.5h10V8M7 17H5a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="7" y="14" width="10" height="6.5" rx="1"/>',
+  trash: '<path d="M4 6.5h16M9.5 6.5V4h5v2.5M6.5 6.5l1 14h9l1-14M10.5 10.5v6M13.5 10.5v6"/>',
+  save: '<path d="M12 3.5v11M7.5 10.5L12 15l4.5-4.5M4 18v2.5h16V18"/>',
+  image: '<rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><circle cx="9" cy="10" r="1.6"/><path d="M4 17.5l5-4 3.5 2.5 3.5-3.5 4 3.5"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  search: '<circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/>',
+};
+const ic = (n) => `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true">${ICONS[n]}</svg>`;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const ymd = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 const today = () => ymd(new Date());
@@ -179,12 +194,13 @@ function needSpaceHtml() {
 function minutesListHtml() {
   if (S.cloud && !S.space) return needSpaceHtml();
   return `
-    <div class="searchbar"><input id="q" type="search" placeholder="회의 내용 · 키워드 검색" value="${esc(S.q)}" autocomplete="off"></div>
+    <div class="searchbar">${ic('search')}<input id="q" type="search" aria-label="회의록 검색" value="${esc(S.q)}" autocomplete="off"></div>
     <div id="chips" class="chips">${chipsHtml()}</div>
-    ${canEdit() ? `<div class="row wrap">
-      <button class="btn primary" data-act="m-text">클로바노트로 작성</button>
-      <button class="btn" data-act="m-rec">녹음으로 작성</button>
-      <button class="btn" data-act="m-new">직접 작성</button>
+    ${canEdit() ? `<h2 class="sech">새 회의록</h2>
+    <div class="start">
+      <button class="tile main" data-act="m-text">${ic('paste')}<b>클로바노트</b></button>
+      <button class="tile" data-act="m-rec">${ic('mic')}<b>녹음</b></button>
+      <button class="tile" data-act="m-new">${ic('pen')}<b>직접 쓰기</b></button>
     </div>` : ''}
     <div id="mlist">${resultsHtml()}</div>`;
 }
@@ -195,9 +211,9 @@ function chipsHtml() {
 
 function resultsHtml() {
   const res = searchMinutes();
-  if (!S.minutes.length) return `<div class="empty">아직 회의록이 없습니다.${canEdit() ? '<br>클로바노트의 대화 내용이나 녹음 파일로 자동 작성할 수 있습니다.' : ''}</div>`;
-  if (!res.length) return `<div class="empty">‘${esc(S.q)}’ 검색 결과가 없습니다.</div>`;
-  let html = S.q.trim() ? `<div class="count">${res.length}건</div>` : '';
+  if (!S.minutes.length) return `<div class="empty">회의록이 없습니다</div>`;
+  if (!res.length) return `<div class="empty">‘${esc(S.q)}’ 검색 결과가 없습니다</div>`;
+  let html = S.q.trim() ? `<div class="count">검색 결과 ${res.length}건</div>` : '';
   let month = '';
   for (const { m, hits } of res) {
     const mo = (m.date || '').slice(0, 7);
@@ -206,13 +222,16 @@ function resultsHtml() {
       const [y, mm] = mo.split('-');
       html += `<h2 class="month">${y}년 ${Number(mm)}월</h2>`;
     }
-    html += `<button class="card" data-act="m-open" data-arg="${esc(m.id)}">
-      <div class="card-date">${esc(fmtDate(m.date))}</div>
-      <div class="card-title">${hl(m.title || '제목 없음')}</div>
-      ${hits.length
-        ? hits.map((h) => `<div class="snip"><span class="tag">${h.label}</span>${hl(h.snip)}</div>`).join('')
-        : `<div class="snip">${esc((m.summary || '').slice(0, 90))}</div>`}
-      <div class="kw">${(m.keywords || []).slice(0, 6).map((k) => `<span>${hl(k)}</span>`).join('')}</div>
+    const d = /^\d{4}-\d{2}-\d{2}$/.test(m.date || '') ? parseDate(m.date) : null;
+    html += `<button class="card mcard" data-act="m-open" data-arg="${esc(m.id)}">
+      <div class="day">${d ? `<b>${d.getDate()}</b><span>${'일월화수목금토'[d.getDay()]}요일</span>` : ''}</div>
+      <div class="mbody">
+        <div class="card-title">${hl(m.title || '제목 없음')}</div>
+        ${hits.length
+          ? hits.map((h) => `<div class="snip"><span class="tag">${h.label}</span>${hl(h.snip)}</div>`).join('')
+          : m.summary ? `<div class="snip two-line">${esc(m.summary.slice(0, 120))}</div>` : ''}
+        ${(m.keywords || []).length ? `<div class="kw${hits.length ? '' : ' one-line'}">${m.keywords.slice(0, 6).map((k) => `<span>${hl(k)}</span>`).join('')}</div>` : ''}
+      </div>
     </button>`;
   }
   return html;
@@ -263,72 +282,90 @@ function minutesDetailHtml(m) {
   const ts = terms();
   const inTranscript = ts.length && ts.some((t) => (m.transcript || '').toLowerCase().includes(t));
   return `
-    <div class="row no-print">
-      <button class="btn" data-act="back">‹ 목록</button>
+    <div class="bar no-print">
+      <button class="btn ghost" data-act="back">${ic('back')}목록</button>
       <span class="grow"></span>
-      <button class="btn" data-act="m-copy" data-arg="${esc(m.id)}">복사</button>
-      <button class="btn" data-act="print">출력</button>
-      ${canEdit() ? `<button class="btn" data-act="m-edit" data-arg="${esc(m.id)}">수정</button>
-      <button class="btn danger" data-act="m-del" data-arg="${esc(m.id)}">삭제</button>` : ''}
+      ${canEdit() ? `<button class="btn ghost" data-act="m-edit" data-arg="${esc(m.id)}">${ic('pen')}수정</button>` : ''}
     </div>
-    <button class="btn primary wordbtn no-print" data-act="m-word" data-arg="${esc(m.id)}">Word 파일로 저장</button>
     <div class="dochead no-print">
       <div class="card-date">${esc(fmtDate(m.date))}</div>
       <h2>${hl(m.title || '제목 없음')}</h2>
       ${(m.keywords || []).length ? `<div class="kw">${m.keywords.map((k) => `<span>${hl(k)}</span>`).join('')}</div>` : ''}
       ${m.summary ? `<div class="summary">${hl(m.summary)}</div>` : ''}
     </div>
+    <div class="acts no-print">
+      <button class="btn primary" data-act="m-word" data-arg="${esc(m.id)}">${ic('save')}Word 저장</button>
+      <button class="btn" data-act="m-copy" data-arg="${esc(m.id)}">${ic('copy')}복사</button>
+      <button class="btn" data-act="print">${ic('print')}출력</button>
+    </div>
     <article class="doc">
       <div class="body">${blocksHtml(minutesBlocks(m))}</div>
-      ${m.transcript ? `<details class="transcript no-print"${inTranscript ? ' open' : ''}><summary>녹취 전문 보기</summary><div class="pre">${hl(m.transcript)}</div></details>` : ''}
-    </article>`;
+      ${m.transcript ? `<details class="transcript no-print"${inTranscript ? ' open' : ''}><summary>녹취 전문</summary><div class="pre">${hl(m.transcript)}</div></details>` : ''}
+    </article>
+    ${canEdit() ? `<div class="foot no-print"><button class="btn ghost danger" data-act="m-del" data-arg="${esc(m.id)}">${ic('trash')}삭제</button></div>` : ''}`;
 }
 
 function minutesEditHtml(d) {
   return `
     <h2 class="vt">${d.id ? '회의록 수정' : '회의록 작성'}</h2>
     ${d.note ? `<div class="notice">${esc(d.note)}</div>` : ''}
-    <label>회의 날짜<input id="f-date" type="date" value="${esc(d.date || today())}"></label>
-    <label>제목<input id="f-title" type="text" value="${esc(d.title || '')}" placeholder="예: 1월 임원회의"></label>
-    <label>시간<input id="f-time" type="text" value="${esc(d.time || '')}" placeholder="예: 오후 1:18 (약 65분 진행)"></label>
-    <label>장소<input id="f-place" type="text" value="${esc(d.place || '')}" placeholder="예: 본당 2층 청년부실"></label>
-    <label>참석자 <small>나눠 적으려면 한 줄에 하나씩 ‘구분: 이름’</small><textarea id="f-att" rows="3" placeholder="교역자: 김○○ 목사님&#10;임원진: 이○○ 회장, 박○○ 서기">${esc(d.attendees || '')}</textarea></label>
-    <label>안건<textarea id="f-agenda" rows="2" placeholder="예: 겨울수련회 일정과 예산, 새가족 환영회 준비">${esc(d.agenda || '')}</textarea></label>
-    <label>키워드 (쉼표로 구분)<input id="f-kw" type="text" value="${esc((d.keywords || []).join(', '))}" placeholder="예: 수련회, 예산, 새가족"></label>
-    <label>요약<textarea id="f-sum" rows="3">${esc(d.summary || '')}</textarea></label>
-    <label>회의록 본문 <small>‘## ’ 큰 제목, ‘- ’ 항목(앞에 두 칸 띄우면 하위 항목), ‘1. ’ 번호, **굵게**. ‘1) 회의 개요’는 위에 적은 내용으로 저절로 들어갑니다</small><textarea id="f-body" rows="16">${esc(d.body || '')}</textarea></label>
-    <label>녹취 전문 <small>검색에 함께 쓰입니다</small><textarea id="f-tr" rows="6">${esc(d.transcript || '')}</textarea></label>
-    <div class="row sticky">
+    <section class="sec">
+      <label>제목<input id="f-title" type="text" value="${esc(d.title || '')}"></label>
+      <div class="duo"><label>날짜<input id="f-date" type="date" value="${esc(d.date || today())}"></label>
+      <label>장소<input id="f-place" type="text" value="${esc(d.place || '')}"></label></div>
+      <label>시간<input id="f-time" type="text" value="${esc(d.time || '')}"></label>
+    </section>
+    <section class="sec">
+      <label>참석자<textarea id="f-att" rows="3">${esc(d.attendees || '')}</textarea></label>
+      <label>안건<textarea id="f-agenda" rows="2">${esc(d.agenda || '')}</textarea></label>
+    </section>
+    <section class="sec">
+      <label>본문<textarea id="f-body" rows="16">${esc(d.body || '')}</textarea></label>
+    </section>
+    <section class="sec">
+      <label>요약<textarea id="f-sum" rows="3">${esc(d.summary || '')}</textarea></label>
+      <label>키워드<input id="f-kw" type="text" value="${esc((d.keywords || []).join(', '))}"></label>
+    </section>
+    <section class="sec">
+      <label>녹취 전문<textarea id="f-tr" rows="6">${esc(d.transcript || '')}</textarea></label>
+    </section>
+    <div class="actions"><div class="row">
       <button class="btn" data-act="m-cancel">취소</button>
       <button class="btn primary grow" data-act="m-save">저장</button>
-    </div>`;
+    </div></div>`;
 }
 
 function recHtml() {
   const text = !!S.view.text;
   const hasKey = !!localStorage.getItem('seogi.gkey');
   return `
-    <h2 class="vt">${text ? '클로바노트로' : '녹음으로'} 회의록 작성</h2>
-    ${hasKey ? '' : `<div class="notice">먼저 <b>설정</b>에서 Gemini API 키를 입력해 주세요.</div>`}
+    <h2 class="vt">${text ? '클로바노트' : '녹음'}</h2>
+    ${hasKey ? '' : `<div class="notice"><b>설정</b>에서 API 키를 먼저 넣어 주세요.</div>`}
     ${text ? `
-    <label>대화 내용 <small>클로바노트에서 복사해 여기에 붙여 넣으세요</small>
-      <textarea id="r-text" rows="10" placeholder="참석자 1 00:00&#10;그러면 회의 시작하겠습니다…">${esc(localStorage.getItem('seogi.draft') || '')}</textarea></label>
-    <p class="help" id="r-count"></p>
-    <label>또는 텍스트 파일(.txt) 선택<input id="r-txt" type="file"></label>` : `
-    <div id="rec-box" class="recbox"></div>
-    <label>또는 녹음 파일 선택<input id="r-file" type="file"${IS_ANDROID ? ' accept="audio/*"' : ''}></label>
-    <p class="help">${IS_ANDROID
-      ? `파일 선택 → ‘음성 녹음’을 고르면 녹음 목록이 열립니다.<br><button class="linkbtn" data-act="rec-anyfile">파일이 안 보이면 모든 파일에서 고르기</button>`
-      : '아이폰: 음성 메모에서 공유 → ‘파일에 저장’을 한 뒤, 여기서 파일 선택 → ‘파일 선택’ → ‘최근 항목’에서 고릅니다.'}</p>`}
-    <label>회의 날짜<input id="r-date" type="date" value="${today()}"></label>
-    <label>참고 정보 <small>참석자 이름, 자주 나오는 고유명사를 적어 두면 더 정확합니다</small>
-      <textarea id="r-hint" rows="3" placeholder="예: 참석 - 김○○ 목사님, 이○○ 회장, 박○○ 서기 / 겨울수련회, 새가족반">${esc(localStorage.getItem('seogi.hint') || '')}</textarea></label>
-    <div id="r-prog" class="prog"></div>
-    <div class="row">
-      <button class="btn" data-act="m-cancel">취소</button>
-      <button class="btn primary grow" data-act="rec-start" ${hasKey ? '' : 'disabled'}>회의록 만들기</button>
-    </div>
-    <p class="help">${text ? '‘참석자 1’처럼 나오는 사람이 누구인지 참고 정보에 적어 두면(예: 참석자 1 = 김○○ 목사님) 회의록에 이름으로 들어갑니다.' : `녹음은 회의록을 만드는 데만 쓰이고 앱에 따로 보관되지 않습니다. 남겨 두려면 ‘녹음 파일 보관하기’를 눌러 주세요. 1시간 분량은 몇 분 걸릴 수 있으니 화면을 켜 둔 채 기다려 주세요.`}</p>`;
+    <section class="sec">
+      <label>대화 내용
+        <textarea id="r-text" rows="9">${esc(localStorage.getItem('seogi.draft') || '')}</textarea></label>
+      <p class="help cnt" id="r-count"></p>
+      <label>텍스트 파일(.txt)<input id="r-txt" type="file"></label>
+    </section>` : `
+    <section class="sec">
+      <div id="rec-box" class="recbox"></div>
+      <div class="or"><span>또는</span></div>
+      <label>녹음 파일<input id="r-file" type="file"${IS_ANDROID ? ' accept="audio/*"' : ''}></label>
+      ${IS_ANDROID ? '<button class="linkbtn" data-act="rec-anyfile">모든 파일에서 고르기</button>' : ''}
+    </section>`}
+    <section class="sec">
+      <label>날짜<input id="r-date" type="date" value="${today()}"></label>
+      <label>참석자 이름, 고유명사
+        <textarea id="r-hint" rows="3">${esc(localStorage.getItem('seogi.hint') || '')}</textarea></label>
+    </section>
+    <div class="actions">
+      <div id="r-prog" class="prog"></div>
+      <div class="row">
+        <button class="btn" data-act="m-cancel">취소</button>
+        <button class="btn primary grow" data-act="rec-start" ${hasKey ? '' : 'disabled'}>회의록 만들기</button>
+      </div>
+    </div>`;
 }
 
 /* ───────── 앱에서 바로 녹음 ─────────
@@ -364,9 +401,9 @@ function recUi() {
     box.innerHTML = `
       <div class="rec-live"><span class="rec-dot${paused || lost ? ' paused' : ''}"></span><b id="rec-time">${mmss(recElapsed())}</b>
         <span>${lost ? '다시 연결하는 중…' : paused ? '일시정지' : '녹음 중'}</span></div>
-      ${REC.gapMs ? `<div class="notice">화면이 꺼졌거나 다른 앱·전화 중이던 약 ${Math.max(1, Math.round(REC.gapMs / 60000))}분은 녹음되지 않았을 수 있습니다. 그 전까지의 녹음은 그대로 있고, 지금은 이어서 녹음하고 있습니다.</div>` : ''}
+      ${REC.gapMs ? `<div class="notice">약 ${Math.max(1, Math.round(REC.gapMs / 60000))}분은 녹음되지 않았을 수 있습니다.</div>` : ''}
       <div class="row"><button class="btn" data-act="rec-pause">${lost ? '이어서 녹음' : paused ? '계속 녹음' : '일시정지'}</button><button class="btn primary grow" data-act="rec-stop">녹음 끝내기</button></div>
-      <p class="help">화면을 켜 둔 채 이 앱을 열어 두세요. 화면이 꺼지거나 전화가 와도 그때까지의 녹음은 남고, 앱으로 돌아오면 저절로 이어서 녹음합니다.</p>`;
+      <p class="help">화면을 켜 두세요</p>`;
   } else if (REC.files) {
     if (!REC.urls.length) REC.urls = REC.files.map((f) => URL.createObjectURL(f));
     const secs = REC.files.reduce((a, f) => a + (f.secs || 0), 0);
@@ -374,8 +411,7 @@ function recUi() {
     box.innerHTML = `
       <div class="rec-done"><b>${REC.restored ? '저장해 둔 지난 녹음' : '녹음 완료'}</b>${secs ? ' · ' + mmss(secs * 1000) : ''} · ${mb.toFixed(1)}MB${REC.files.length > 1 ? ` · ${REC.files.length}개 부분(중간에 끊긴 뒤 이어 녹음)` : ''}</div>
       ${REC.urls.map((u) => `<audio controls src="${u}"></audio>`).join('')}
-      <div class="row wrap"><button class="btn sm" data-act="rec-save">녹음 파일 보관하기</button><button class="btn sm danger" data-act="rec-clear">지우고 다시 녹음</button></div>
-      <p class="help">아래 ‘회의록 만들기’를 누르면 이 녹음으로 작성합니다.</p>`;
+      <div class="row wrap"><button class="btn sm" data-act="rec-save">녹음 파일 보관하기</button><button class="btn sm danger" data-act="rec-clear">지우고 다시 녹음</button></div>`;
   } else {
     box.innerHTML = `<button class="btn rec-go" data-act="rec-go"><span class="rec-dot"></span>앱에서 바로 녹음</button>`;
   }
@@ -802,7 +838,7 @@ function progressBar(el) {
     bar.firstElementChild.style.width = shown + '%';
     bar.setAttribute('aria-valuenow', n);
     $('.pbar-pct', el).textContent = n + '%';
-    $('.pbar-sub', el).textContent = `${mmss(Date.now() - t0)} 지남${expect ? ' · 이 단계의 퍼센트는 예상치입니다' : ''}`;
+    $('.pbar-sub', el).textContent = `${mmss(Date.now() - t0)} 지남${expect ? ' · 예상 진행률' : ''}`;
   };
   const tick = () => draw(expect ? from + (to - from) * 0.97 * (1 - Math.exp(-1.6 * (Date.now() - start) / 1000 / expect)) : shown);
   const timer = setInterval(tick, 500);
@@ -990,8 +1026,8 @@ function bulletinListHtml() {
   if (S.cloud && !S.space) return needSpaceHtml();
   const list = [...S.bulletins].sort(byDateDesc);
   return `
-    ${canEdit() ? `<div class="row"><button class="btn primary" data-act="b-new">새 주보 만들기</button></div>` : ''}
-    ${list.length ? '' : `<div class="empty">아직 주보가 없습니다.</div>`}
+    ${canEdit() ? `<button class="btn primary wide-btn" data-act="b-new">${ic('plus')}새 주보 만들기</button>` : ''}
+    ${list.length ? '' : `<div class="empty">주보가 없습니다</div>`}
     ${list.map((b) => `<button class="card" data-act="b-open" data-arg="${esc(b.id)}">
       <div class="card-date">${esc(fmtDate(b.date))}</div>
       <div class="card-title">${esc((b.cellTitle || '주보').split('\n')[0])}</div>
@@ -1087,17 +1123,18 @@ function bulletinPageHtml(b, edit) {
 function bulletinEditHtml(b) {
   const edit = canEdit();
   return `
-    <div class="row no-print wrap">
-      <button class="btn" data-act="back">‹ 목록</button>
-      ${edit ? `<input id="b-date" type="date" value="${esc(b.date)}">` : ''}
+    <div class="bar no-print">
+      <button class="btn ghost" data-act="back">${ic('back')}목록</button>
       <span class="grow"></span>
-      <button class="btn" data-act="b-png">이미지 저장</button>
-      <button class="btn" data-act="print">출력</button>
-      ${edit ? `${b.saved ? `<button class="btn danger" data-act="b-del">삭제</button>` : ''}
+      ${edit ? `<input id="b-date" type="date" aria-label="주보 날짜" value="${esc(b.date)}">
       <button class="btn primary" data-act="b-save">저장</button>` : ''}
     </div>
-    ${edit ? `<p class="help no-print">글자를 눌러 바로 고칩니다. 내용이 칸을 넘치면 아래가 잘려 보이니 분량을 맞춰 주세요.</p>
-    <input id="b-qrfile" type="file" accept="image/*" hidden>` : ''}
+    <div class="acts no-print">
+      <button class="btn" data-act="b-png">${ic('image')}이미지 저장</button>
+      <button class="btn" data-act="print">${ic('print')}출력</button>
+      ${edit && b.saved ? `<button class="btn danger" data-act="b-del">${ic('trash')}삭제</button>` : ''}
+    </div>
+    ${edit ? `<input id="b-qrfile" type="file" accept="image/*" hidden>` : ''}
     <div class="pagewrap${edit ? ' editing' : ''}" id="pagewrap">${bulletinPageHtml(b, edit)}</div>`;
 }
 
@@ -1117,11 +1154,12 @@ function rerenderPage(edit = canEdit()) {
 
 // 넓은 화면은 인쇄 모양(가로 두 쪽) 그대로, 좁은 화면은 쪽을 세로로 쌓아 크게 보여 준다.
 function fitPage() {
+  const vw = document.documentElement.clientWidth;
   const w = $('#pagewrap');
   if (!w) return;
-  const narrow = window.innerWidth < 1000;
+  const narrow = vw < 1000;
   w.classList.toggle('narrow', narrow);
-  w.style.zoom = narrow ? Math.min(1.2, (window.innerWidth - 20) / 561) : Math.min(1, (Math.min(window.innerWidth, 1180) - 24) / 1123);
+  w.style.zoom = narrow ? Math.min(1.2, (vw - 32) / 561) : Math.min(1, (Math.min(vw, 1180) - 32) / 1123);
 }
 
 async function qrPicked(file) {
@@ -1204,22 +1242,18 @@ function settingsHtml() {
       </div>
       ${S.user && S.space ? `<button class="btn" data-act="upload-local">이 기기에 저장했던 자료를 클라우드로 올리기</button>` : ''}
     </section>` : `
-    <section class="set">
-      <h3>저장 위치</h3>
-      <p>지금은 <b>이 기기에만</b> 저장됩니다. 클라우드 공유는 Firebase 연결 후 켜집니다.</p>
-    </section>`}
+`}
     ${canEdit() ? `
     <section class="set">
-      <h3>회의록 AI (Gemini)</h3>
-      <p class="help">Google AI Studio(aistudio.google.com)에서 발급한 API 키를 넣습니다. 키는 이 기기에만 저장됩니다.</p>
+      <h3>회의록 AI</h3>
       <label>API 키<input id="s-gkey" type="password" value="${esc(localStorage.getItem('seogi.gkey') || '')}" autocomplete="off"></label>
       <label>모델<input id="s-gmodel" type="text" value="${esc(localStorage.getItem('seogi.gmodel') || DEFAULT_MODEL)}" autocomplete="off"></label>
-      <div class="row"><button class="btn primary" data-act="key-save">저장하고 확인</button></div>
+      <div class="row"><button class="btn primary grow" data-act="key-save">저장하고 확인</button></div>
     </section>
     <section class="set">
       <h3>백업</h3>
-      <div class="row wrap">
-        <button class="btn" data-act="export">전체 내보내기</button>
+      <div class="duo">
+        <button class="btn" data-act="export">내보내기</button>
         <label class="btn filebtn">가져오기<input id="s-import" type="file" accept=".json,application/json" hidden></label>
       </div>
     </section>` : ''}
