@@ -1,7 +1,7 @@
 import { FIREBASE_CONFIG } from './firebase-config.js';
 import { parseBody, buildDocx } from './docx.js';
 
-const APP_VERSION = 15;
+const APP_VERSION = 16;
 const FB = 'https://www.gstatic.com/firebasejs/10.14.1/';
 const G = 'https://generativelanguage.googleapis.com';
 const DEFAULT_MODEL = 'gemini-flash-latest';
@@ -19,6 +19,7 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 // 선 아이콘(24×24)
 const ICONS = {
   back: '<path d="M15 5l-7 7 7 7"/>',
+  undo: '<path d="M8 4.5L3.5 9 8 13.5"/><path d="M4 9h10a5.5 5.5 0 0 1 0 11H9"/>',
   paste: '<rect x="5" y="5" width="14" height="16" rx="2.5"/><path d="M9 5V3.5h6V5M9 11h6M9 15h4"/>',
   mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/>',
   pen: '<path d="M4 20l1-4.5L16 4.5l3.5 3.5L8.5 19z"/><path d="M13.5 7l3.5 3.5"/>',
@@ -1197,6 +1198,19 @@ function resumeDraft() {
   } catch { dropDraft(); }
 }
 
+// 지운 항목이 있으면 ‘되돌리기’ 단추를 보여 준다.
+const UNDO_HTML = '<div class="row undo" id="b-undo" hidden><button class="btn grow" data-act="b-undo"></button></div>';
+const firstText = (v) => (typeof v === 'string' ? v.trim() : v && typeof v === 'object' ? Object.values(v).map(firstText).find(Boolean) || '' : '');
+function undoUi() {
+  const el = $('#b-undo');
+  if (!el) return;
+  const u = S.view.undo?.[S.view.undo.length - 1];
+  el.hidden = !u;
+  if (!u) return;
+  const name = firstText(u.item).split('\n')[0].replace(/\s+/g, ' ');
+  $('button', el).innerHTML = `${ic('undo')}<span>삭제 되돌리기${name ? ` · ${esc(name)}` : ''}</span>`;
+}
+
 // 종이 칸을 넘쳐 잘리는 쪽이 있으면 알린다. 편집 단추가 없는 실제 인쇄 모양을 화면 밖에 그려서 잰다.
 let overTimer = 0;
 function checkOverflow() {
@@ -1242,7 +1256,8 @@ function bulletinEditHtml(b) {
     ${phone && !form ? '<div id="b-over" class="notice no-print" hidden></div>' : ''}
     ${form ? `<div id="bform" class="no-print">${bulletinFormHtml(b)}</div>` : ''}
     <div class="pagewrap${edit && !form ? ' editing' : ''}${form ? ' off' : ''}" id="pagewrap">${bulletinPageHtml(b, edit && !form)}</div>
-    ${phone ? `<div class="actions no-print"><div class="row">
+    ${edit && !phone ? `<div class="pcundo no-print">${UNDO_HTML}</div>` : ''}
+    ${phone ? `<div class="actions no-print">${UNDO_HTML}<div class="row">
       <button class="btn grow" data-act="b-mode" data-arg="${form ? 'page' : 'form'}">${form ? '주보로 보기' : '칸별로 쓰기'}</button>
       <button class="btn primary grow" data-act="b-save">저장</button>
     </div></div>` : ''}`;
@@ -1261,6 +1276,7 @@ function rerenderPage(edit = canEdit()) {
   $('#pagewrap').innerHTML = bulletinPageHtml(S.view.doc, edit && !inForm());
   if ($('#bform')) { $('#bform').innerHTML = bulletinFormHtml(S.view.doc); growAll(); }
   window.scrollTo(0, y);
+  undoUi();
   checkOverflow();
 }
 
@@ -1394,7 +1410,7 @@ function render() {
   main.innerHTML = html;
   main.classList.toggle('wide', v.name === 'bedit' && !v.phone);
   fitPage();
-  if (v.name === 'bedit') { growAll(); checkOverflow(); document.fonts?.ready.then(checkOverflow); }
+  if (v.name === 'bedit') { growAll(); undoUi(); checkOverflow(); document.fonts?.ready.then(checkOverflow); }
   if (v.name === 'rec') { if (v.text) draftChanged(); else { recUi(); recRestore(); } }
 }
 
@@ -1557,9 +1573,23 @@ const ACT = {
     const ks = path.split('.');
     const i = Number(ks.pop());
     if (S.view.phone && hasText(getPath(S.view.doc, path)) && !confirm('삭제할까요?')) return;
-    getPath(readBulletin(), ks.join('.')).splice(i, 1);
+    const list = ks.join('.');
+    const [item] = getPath(readBulletin(), list).splice(i, 1);
+    (S.view.undo ??= []).push({ list, i, item });
     rerenderPage();
     keepDraft();
+  },
+  // 마지막에 지운 것부터 원래 자리에 되살린다.
+  'b-undo'() {
+    const u = S.view.undo?.pop();
+    if (!u) return;
+    const arr = readBulletin()[u.list];
+    const i = Math.min(u.i, arr.length);
+    arr.splice(i, 0, u.item);
+    rerenderPage();
+    keepDraft();
+    $$(inForm() ? '[data-f]' : '#pagewrap [data-p]')
+      .find((el) => `${el.dataset.f || el.dataset.p}.`.startsWith(`${u.list}.${i}.`))?.scrollIntoView({ block: 'center' });
   },
   'b-merge'(i) { const r = readBulletin().duty[i]; r.merged = !r.merged; rerenderPage(); keepDraft(); },
   'b-qr'(i) { qrPicked.i = Number(i); $('#b-qrfile').click(); },
