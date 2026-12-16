@@ -1,6 +1,6 @@
 import { FIREBASE_CONFIG } from './firebase-config.js';
 
-const APP_VERSION = 8;
+const APP_VERSION = 9;
 const FB = 'https://www.gstatic.com/firebasejs/10.14.1/';
 const G = 'https://generativelanguage.googleapis.com';
 const DEFAULT_MODEL = 'gemini-flash-latest';
@@ -535,9 +535,15 @@ async function gGen(key, model, parts, cfg) {
     body: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig: cfg }),
   });
   if (!r.ok) throw Object.assign(new Error(await gErr(r)), { status: r.status });
-  const c = (await r.json()).candidates?.[0];
+  const j = await r.json();
+  const c = j.candidates?.[0];
   const text = (c?.content?.parts || []).filter((p) => !p.thought).map((p) => p.text || '').join('');
-  if (!text) throw new Error('AI 응답이 비어 있습니다.' + (c?.finishReason ? ` (${c.finishReason})` : ''));
+  if (!text.trim()) {
+    const u = j.usageMetadata || {};
+    const audioTok = (u.promptTokensDetails || []).find((d) => d.modality === 'AUDIO')?.tokenCount || 0;
+    const diag = [model, c?.finishReason || j.promptFeedback?.blockReason || '답 없음', `음성 ${audioTok}`, `생각 ${u.thoughtsTokenCount || 0}`].join(' · ');
+    throw Object.assign(new Error(`Gemini가 빈 답을 보냈습니다. 잠시 뒤 다시 눌러 주세요. [${diag}]`), { empty: true });
+  }
   return { text, truncated: c.finishReason === 'MAX_TOKENS' };
 }
 
@@ -562,13 +568,14 @@ async function otherModels(key, model) {
 let workingModel = ''; // 이번 작업에서 실제로 응답한 모델(다음 구간은 여기부터 시도)
 
 // 붐비면 5·15·30초, 사용 한도면 65초 기다려 다시 시도하고, 그래도 안 되면 다른 모델로 넘어간다.
-async function gGenRetry(key, model, parts, cfg, onWait) {
+// emptyOut: 빈 답이 두 번 오면 다른 모델로 넘기지 않고 바로 알린다(녹음을 잘라서 다시 하려고).
+async function gGenRetry(key, model, parts, cfg, onWait, emptyOut = false) {
   const queue = [workingModel || model];
   let listed = false;
   let firstErr = null;
   while (queue.length) {
     const m = queue.shift();
-    for (let busy = 0, quota = 0; ;) {
+    for (let busy = 0, quota = 0, empty = 0; ;) {
       try {
         const out = await gGen(key, m, parts, cfg);
         workingModel = m;
@@ -576,7 +583,13 @@ async function gGenRetry(key, model, parts, cfg, onWait) {
       } catch (e) {
         firstErr = firstErr || e;
         const tries = listed ? 1 : 3;
-        if (isBusy(e) && busy < tries) {
+        if (e.empty && empty < (listed ? 0 : 1)) {
+          empty++;
+          onWait('빈 답이 와서 다시 시도합니다');
+          await sleep(3000);
+        } else if (e.empty && emptyOut) {
+          throw e;
+        } else if (isBusy(e) && busy < tries) {
           const sec = [5, 15, 30][busy++];
           onWait(`서버가 붐벼 ${sec}초 뒤 다시 시도합니다`);
           await sleep(sec * 1000);
@@ -584,7 +597,7 @@ async function gGenRetry(key, model, parts, cfg, onWait) {
           quota++;
           onWait('사용 한도 때문에 1분쯤 기다립니다');
           await sleep(65000);
-        } else if (isBusy(e) || e.status === 429 || e.status === 404) {
+        } else if (e.empty || isBusy(e) || e.status === 429 || e.status === 404) {
           break; // 다음 모델로
         } else throw e;
       }
@@ -625,6 +638,33 @@ function audioDuration(file) {
   });
 }
 
+// 녹음을 짧은 WAV 조각으로 자른다. 긴 녹음에 Gemini가 빈 답을 보낼 때 쓴다.
+const CHUNK_SECS = 5 * 60;
+async function splitAudio(file) {
+  const RATE = 16000;
+  const buf = await new OfflineAudioContext(1, 1, RATE).decodeAudioData(await file.arrayBuffer());
+  const chans = Array.from({ length: buf.numberOfChannels }, (_, i) => buf.getChannelData(i));
+  const size = CHUNK_SECS * RATE;
+  const out = [];
+  for (let at = 0; at < buf.length; at += size) {
+    const n = Math.min(size, buf.length - at);
+    if (out.length && n < RATE) break; // 1초도 안 되는 꼬리는 버린다
+    const v = new DataView(new ArrayBuffer(44 + n * 2));
+    const str = (o, t) => [...t].forEach((ch, i) => v.setUint8(o + i, ch.charCodeAt(0)));
+    str(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); str(8, 'WAVEfmt ');
+    v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+    v.setUint32(24, RATE, true); v.setUint32(28, RATE * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+    str(36, 'data'); v.setUint32(40, n * 2, true);
+    for (let i = 0; i < n; i++) {
+      let x = 0;
+      for (const c of chans) x += c[at + i];
+      v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, x / chans.length)) * 32767, true);
+    }
+    out.push({ file: new File([v], 'part.wav', { type: 'audio/wav' }), from: at / RATE, to: (at + n) / RATE });
+  }
+  return out;
+}
+
 const SEG_SECS = 20 * 60; // 긴 녹음은 20분씩 나눠 받아 적는다(한 번에 받을 수 있는 글 분량에 한계가 있어서).
 
 const TRANSCRIBE_PROMPT = (hint, range) => `이 녹음은 교회 청년부 임원회의(목사님과 임원진)입니다. ${range ? `녹음 전체 중 [${mmss(range.from * 1000)}]부터 [${mmss(range.to * 1000)}]까지의 구간만 한국어로 빠짐없이 받아 적어 주세요. 그 밖의 구간은 쓰지 않습니다. 시간 표시는 녹음 전체 기준으로 씁니다.` : '한국어로 처음부터 끝까지 빠짐없이 받아 적어 주세요.'}
@@ -633,6 +673,7 @@ const TRANSCRIBE_PROMPT = (hint, range) => `이 녹음은 교회 청년부 임�
 - 말한 사람이 바뀌면 줄을 바꾸고 "이름: " 또는 "화자1: "처럼 앞에 표시합니다. 이름을 알 수 있으면 이름을 씁니다.
 - 대략 1~2분마다 줄 앞에 [분:초] 시간을 붙입니다.
 - "어", "음" 같은 군말은 빼되, 내용은 줄이거나 요약하지 않습니다.
+- 말소리가 전혀 없으면 "[말소리 없음]"이라고만 씁니다.
 - 받아 적은 내용만 출력합니다. 머리말이나 설명은 쓰지 않습니다.
 ${hint ? `\n참고 정보(이름·고유명사 표기에 사용):\n${hint}\n` : ''}`;
 
@@ -713,7 +754,40 @@ async function makeMinutes() {
   workingModel = '';
   try {
     lock = await navigator.wakeLock?.request('screen').catch(() => null);
-    const tr = { text: '', truncated: false };
+    const tr = { text: '', truncated: false, missed: 0 };
+    const byChunks = async (file, ck, tag, err, p0, p1) => {
+      step(`2/3 빈 답이 와서 녹음을 짧게 나누는 중…${tag}`);
+      let chunks;
+      try { chunks = await splitAudio(file); } catch { throw err; }
+      const texts = [];
+      let missed = 0;
+      for (const [k, c] of chunks.entries()) {
+        const label = `2/3 짧게 나눠 글로 옮기는 중…${tag} (${k + 1}/${chunks.length} 조각)`;
+        const wait = (w) => step(`${label} — ${w}`);
+        const at = (x) => p0 + (p1 - p0) * (k + x) / chunks.length;
+        let t = trCache.get(`${ck}|c${k}`);
+        if (!t) {
+          step(label);
+          bar.phase(at(0), at(0.2));
+          const up = await gUploadRetry(c.file, key, bar.at, wait);
+          uploads.push(up);
+          bar.phase(at(0.2), at(1), 35);
+          const note = `\n이 녹음은 전체 회의의 [${mmss(c.from * 1000)}]~[${mmss(c.to * 1000)}] 부분입니다. 시간 표시는 [${mmss(c.from * 1000)}]부터 시작하는 것으로 계산해 씁니다.`;
+          try {
+            t = (await gGenRetry(key, model, [{ file_data: { mime_type: up.mimeType || 'audio/wav', file_uri: up.uri } }, { text: TRANSCRIBE_PROMPT(hint) + note }], { maxOutputTokens: 65536 }, wait)).text.trim();
+            trCache.set(`${ck}|c${k}`, t);
+          } catch (e) {
+            if (!e.empty) throw e;
+            err = e;
+            missed++;
+            t = `[${mmss(c.from * 1000)}~${mmss(c.to * 1000)} 받아 적지 못한 부분]`;
+          }
+        }
+        texts.push(t);
+      }
+      if (missed === chunks.length) throw err;
+      return { text: texts.join('\n'), truncated: false, missed };
+    };
     for (const [fi, file] of files.entries()) {
       // 전체 막대: 녹음마다 0~90%를 똑같이 나눠 갖고(그중 앞 20%가 업로드), 회의록 정리가 90~100%
       const f0 = 90 * fi / files.length;
@@ -741,23 +815,31 @@ async function makeMinutes() {
           step(label);
           bar.phase(fu + (f1 - fu) * i / segs, fu + (f1 - fu) * (i + 1) / segs, Math.min(180, Math.max(25, (dur ? dur / segs : 600) * 0.12)));
           const range = segs > 1 ? { from: i * SEG_SECS, to: Math.min(dur, (i + 1) * SEG_SECS) } : null;
-          part = await gGenRetry(key, model, [audio, { text: TRANSCRIBE_PROMPT(hint, range) }], { temperature: 0.1, maxOutputTokens: 65536 }, (w) => step(`${label} — ${w}`));
-          trCache.set(ck, part);
+          const wait = (w) => step(`${label} — ${w}`);
+          const canSplit = segs === 1 && file.size < 80e6; // 한 시간이 넘는 녹음을 통째로 풀면 폰 메모리가 모자랄 수 있다
+          try {
+            part = await gGenRetry(key, model, [audio, { text: TRANSCRIBE_PROMPT(hint, range) }], { maxOutputTokens: 65536 }, wait, canSplit);
+          } catch (e) {
+            if (!e.empty || !canSplit) throw e;
+            part = await byChunks(file, ck, tag, e, fu, f1);
+          }
+          if (!part.missed) trCache.set(ck, part);
         }
         tr.text += part.text.trim() + '\n';
         tr.truncated = tr.truncated || part.truncated;
+        tr.missed += part.missed || 0;
       }
     }
     step('3/3 회의록으로 정리하는 중…');
     bar.phase(90, 100, 25);
-    const mi = await gGenRetry(key, model, [{ text: MINUTES_PROMPT(tr.text, fmtDate(date), hint) }], { temperature: 0.2, maxOutputTokens: 16384, responseMimeType: 'application/json', responseSchema: MINUTES_SCHEMA }, (w) => step(`3/3 회의록으로 정리하는 중… — ${w}`));
+    const mi = await gGenRetry(key, model, [{ text: MINUTES_PROMPT(tr.text, fmtDate(date), hint) }], { maxOutputTokens: 32768, responseMimeType: 'application/json', responseSchema: MINUTES_SCHEMA }, (w) => step(`3/3 회의록으로 정리하는 중… — ${w}`));
     let j;
     try { j = JSON.parse(mi.text); } catch { j = { title: '', attendees: '', keywords: [], summary: '', body: mi.text }; }
     S.view = {
       name: 'edit',
       doc: {
         date, title: j.title, attendees: j.attendees, keywords: j.keywords || [], summary: j.summary, body: j.body, transcript: tr.text.trim(),
-        note: (tr.truncated ? '녹음이 길어 녹취 일부가 잘렸을 수 있습니다. ' : '') + 'AI가 작성한 초안입니다. 이름과 결정 사항을 확인하고 저장해 주세요.',
+        note: (tr.missed ? `녹음 중 ${tr.missed}곳(약 5분씩)은 받아 적지 못했습니다. 녹취 전문에 시간이 표시돼 있으니 그 부분은 직접 확인해 주세요. ` : '') + (tr.truncated ? '녹음이 길어 녹취 일부가 잘렸을 수 있습니다. ' : '') + 'AI가 작성한 초안입니다. 이름과 결정 사항을 확인하고 저장해 주세요.',
       },
     };
     render();
