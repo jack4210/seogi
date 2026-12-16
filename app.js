@@ -1,6 +1,7 @@
 import { FIREBASE_CONFIG } from './firebase-config.js';
+import { parseBody, buildDocx } from './docx.js';
 
-const APP_VERSION = 10;
+const APP_VERSION = 11;
 const FB = 'https://www.gstatic.com/firebasejs/10.14.1/';
 const G = 'https://generativelanguage.googleapis.com';
 const DEFAULT_MODEL = 'gemini-flash-latest';
@@ -139,7 +140,8 @@ function snippet(text, i) {
   return (from > 0 ? '…' : '') + text.slice(from, to).replace(/#+ /g, '').replace(/\s+/g, ' ') + (to < text.length ? '…' : '');
 }
 
-const mFields = (m) => [['제목', m.title], ['키워드', (m.keywords || []).join(', ')], ['참석', m.attendees], ['요약', m.summary], ['회의록', m.body], ['녹취', m.transcript]];
+const plain = (t) => String(t || '').replace(/\*\*/g, '');
+const mFields = (m) => [['제목', m.title], ['키워드', (m.keywords || []).join(', ')], ['참석', plain(m.attendees)], ['장소', m.place], ['안건', plain(m.agenda)], ['요약', m.summary], ['회의록', plain(m.body)], ['녹취', m.transcript]];
 
 function searchMinutes() {
   const ts = terms();
@@ -216,14 +218,44 @@ function resultsHtml() {
   return html;
 }
 
-function bodyHtml(text) {
-  return String(text || '').split('\n').map((l) => {
-    const t = l.trim();
-    if (!t) return '';
-    if (/^#{1,3} /.test(t)) return `<h3>${hl(t.replace(/^#+ /, ''))}</h3>`;
-    if (/^[-•*] /.test(t)) return `<div class="bul">${hl(t.slice(2))}</div>`;
-    return `<p>${hl(t)}</p>`;
+// 회의록 한 건을 양식 순서대로 늘어놓는다. 앱 화면·출력·Word가 모두 이것을 쓴다.
+function minutesBlocks(m) {
+  const li = (label, text, level = 0) => ({ type: 'li', level, runs: [{ t: label, b: true }, ...(text ? [{ t: ' ' + text, b: false }] : [])] });
+  const people = plain(m.attendees).split('\n').map((l) => l.replace(/^[\s\-•]+/, '').trim()).filter(Boolean);
+  const out = [{ type: 'h', runs: [{ t: '1) 회의 개요', b: true }] }];
+  out.push(li('일시:', [fmtDate(m.date).replace(' (', '('), m.time].filter(Boolean).join(' ')));
+  out.push(li('장소:', m.place || '미기재'));
+  if (people.length > 1) {
+    out.push(li('참석자:'));
+    for (const p of people) {
+      const g = p.match(/^([^:：]{1,30})[:：]\s*(.+)$/);
+      out.push(g ? li(g[1] + ':', g[2], 1) : { type: 'li', level: 1, runs: [{ t: p, b: false }] });
+    }
+  } else out.push(li('참석자:', people[0] || '미기재'));
+  if (m.agenda) out.push(li('안건:', plain(m.agenda).replace(/\s*\n\s*/g, ' / ')));
+  return [...out, ...parseBody(m.body)];
+}
+
+function blocksHtml(blocks) {
+  const n = [0, 0, 0];
+  return blocks.map((b, i) => {
+    const html = b.runs.map((r) => (r.b ? `<b>${hl(r.t)}</b>` : hl(r.t))).join('');
+    if (b.type === 'h') return `<h3>${html}</h3>`;
+    if (b.type === 'p') return `<p>${html}</p>`;
+    let mark = ['●', '○', '■'][b.level];
+    if (b.type === 'num') {
+      if (blocks[i - 1]?.group !== b.group) n.fill(0);
+      n[b.level]++;
+      n.fill(0, b.level + 1);
+      mark = n[b.level] + '.';
+    }
+    return `<div class="li l${b.level}${b.type === 'num' ? ' num' : ''}"><span class="mk">${mark}</span><span>${html}</span></div>`;
   }).join('');
+}
+
+function minutesDocx(m) {
+  const name = `${m.date}_${(m.title || '회의록').replace(/[\\/:*?"<>|\n]/g, ' ').trim()}.docx`;
+  return buildDocx(minutesBlocks(m), m.title || '회의록', name);
 }
 
 function minutesDetailHtml(m) {
@@ -239,13 +271,15 @@ function minutesDetailHtml(m) {
       ${canEdit() ? `<button class="btn" data-act="m-edit" data-arg="${esc(m.id)}">수정</button>
       <button class="btn danger" data-act="m-del" data-arg="${esc(m.id)}">삭제</button>` : ''}
     </div>
-    <article class="doc">
+    <button class="btn primary wordbtn no-print" data-act="m-word" data-arg="${esc(m.id)}">Word 파일로 저장</button>
+    <div class="dochead no-print">
       <div class="card-date">${esc(fmtDate(m.date))}</div>
       <h2>${hl(m.title || '제목 없음')}</h2>
-      ${m.attendees ? `<div class="meta"><b>참석</b> ${hl(m.attendees)}</div>` : ''}
       ${(m.keywords || []).length ? `<div class="kw">${m.keywords.map((k) => `<span>${hl(k)}</span>`).join('')}</div>` : ''}
       ${m.summary ? `<div class="summary">${hl(m.summary)}</div>` : ''}
-      <div class="body">${bodyHtml(m.body)}</div>
+    </div>
+    <article class="doc">
+      <div class="body">${blocksHtml(minutesBlocks(m))}</div>
       ${m.transcript ? `<details class="transcript no-print"${inTranscript ? ' open' : ''}><summary>녹취 전문 보기</summary><div class="pre">${hl(m.transcript)}</div></details>` : ''}
     </article>`;
 }
@@ -256,10 +290,13 @@ function minutesEditHtml(d) {
     ${d.note ? `<div class="notice">${esc(d.note)}</div>` : ''}
     <label>회의 날짜<input id="f-date" type="date" value="${esc(d.date || today())}"></label>
     <label>제목<input id="f-title" type="text" value="${esc(d.title || '')}" placeholder="예: 1월 임원회의"></label>
-    <label>참석자<input id="f-att" type="text" value="${esc(d.attendees || '')}" placeholder="예: 목사님, 회장, 부회장, 서기"></label>
+    <label>시간<input id="f-time" type="text" value="${esc(d.time || '')}" placeholder="예: 오후 1:18 (약 65분 진행)"></label>
+    <label>장소<input id="f-place" type="text" value="${esc(d.place || '')}" placeholder="예: 본당 2층 청년부실"></label>
+    <label>참석자 <small>나눠 적으려면 한 줄에 하나씩 ‘구분: 이름’</small><textarea id="f-att" rows="3" placeholder="교역자: 김○○ 목사님&#10;임원진: 이○○ 회장, 박○○ 서기">${esc(d.attendees || '')}</textarea></label>
+    <label>안건<textarea id="f-agenda" rows="2" placeholder="예: 겨울수련회 일정과 예산, 새가족 환영회 준비">${esc(d.agenda || '')}</textarea></label>
     <label>키워드 (쉼표로 구분)<input id="f-kw" type="text" value="${esc((d.keywords || []).join(', '))}" placeholder="예: 수련회, 예산, 새가족"></label>
     <label>요약<textarea id="f-sum" rows="3">${esc(d.summary || '')}</textarea></label>
-    <label>회의록 본문 <small>‘## ’로 시작하면 소제목, ‘- ’로 시작하면 항목</small><textarea id="f-body" rows="16">${esc(d.body || '')}</textarea></label>
+    <label>회의록 본문 <small>‘## ’ 큰 제목, ‘- ’ 항목(앞에 두 칸 띄우면 하위 항목), ‘1. ’ 번호, **굵게**. ‘1) 회의 개요’는 위에 적은 내용으로 저절로 들어갑니다</small><textarea id="f-body" rows="16">${esc(d.body || '')}</textarea></label>
     <label>녹취 전문 <small>검색에 함께 쓰입니다</small><textarea id="f-tr" rows="6">${esc(d.transcript || '')}</textarea></label>
     <div class="row sticky">
       <button class="btn" data-act="m-cancel">취소</button>
@@ -691,12 +728,29 @@ const MINUTES_PROMPT = (transcript, date, hint) => `아래는 ${date} 교회 청
 - 녹취는 음성 인식 결과라 잘못 적힌 낱말이 있을 수 있습니다. 문맥상 분명한 것만 바로잡고, 이름·날짜·금액이 불확실하면 뒤에 "(확인 필요)"를 붙입니다.
 - "참석자 1", "화자1" 같은 표시는 참고 정보나 대화 속에서 누구인지 분명할 때만 이름으로 바꿉니다.
 - title: 회의 성격이 드러나는 짧은 제목 (예: "1월 정기 임원회의")
-- attendees: 녹취에서 확인되는 참석자를 쉼표로 나열. 알 수 없으면 빈 문자열.
+- time: 회의 시작 시각과 길이. 녹취나 참고 정보에 나올 때만 "오후 2:00 (약 60분 진행)"처럼 씁니다. 모르면 빈 문자열.
+- place: 회의 장소. 나오지 않으면 빈 문자열. 추측하지 않습니다.
+- attendees: 확인되는 참석자. 한 줄에 한 묶음씩 "교역자: 김○○ 목사님" / "임원진: 이○○ 회장, 박○○ 서기" 형식. 묶음을 나눌 수 없으면 한 줄에 쉼표로. 알 수 없으면 빈 문자열.
+- agenda: 이 회의에서 다룬 안건을 한 문장(명사형)으로.
 - keywords: 나중에 검색할 때 쓸 핵심 키워드 5~12개 (행사명, 안건, 사람 이름, 부서, 날짜가 걸린 일 등). 짧은 명사로.
 - summary: 회의 전체를 2~3문장으로 요약.
-- body: 회의록 본문. 아래 형식의 일반 텍스트로 씁니다.
-  "## 안건 1. 제목" 줄 다음에 "- 논의: ...", "- 결정: ..." 항목을 적습니다. 안건마다 반복합니다.
-  마지막에 "## 할 일" 아래 "- 담당자: 할 일 (기한)" 형식으로, 이어서 "## 다음 회의"와 "## 기도제목"이 나왔으면 적습니다. 나오지 않은 항목은 생략합니다.
+- body: 회의록 본문. 문장은 "~함", "~하기로 함"으로 끝나는 개조식. 중요한 결정·날짜·금액은 **굵게** 표시합니다. 하위 항목은 앞에 빈칸 두 개를 둡니다. 정확히 아래 세 부분으로, 이 형식 그대로 씁니다(회의 개요는 따로 들어가므로 쓰지 않습니다):
+## 2) 주요 협의 내용
+- **주제 제목**
+  - 논의한 내용 -> 나온 의견이나 문제 -> 정해진 방향. 흐름을 " -> "로 잇습니다.
+  - 같은 주제의 다른 논의
+    - **세부 항목:** 필요할 때만
+## 3) 결론 및 결정 사항
+1. **항목:** 결정된 내용
+2. **항목:** 결정된 내용
+## 4) 향후 계획 (Action Items)
+- **[담당자]** 할 일과 기한
+- **차기 회의 일정:** 날짜와 시간 (안건)
+- **주요 리스크 사항:**
+  - 주의하거나 걱정되는 점으로 나온 내용
+- **기도제목:**
+  - 나눈 기도제목
+  녹취에 나오지 않은 항목(차기 회의, 리스크, 기도제목 등)은 줄째 뺍니다. 담당자가 정해지지 않았으면 **[담당 미정]**으로 씁니다.
 ${hint ? `\n참고 정보:\n${hint}\n` : ''}
 녹취:
 ${transcript}`;
@@ -705,12 +759,15 @@ const MINUTES_SCHEMA = {
   type: 'OBJECT',
   properties: {
     title: { type: 'STRING' },
+    time: { type: 'STRING' },
+    place: { type: 'STRING' },
     attendees: { type: 'STRING' },
+    agenda: { type: 'STRING' },
     keywords: { type: 'ARRAY', items: { type: 'STRING' } },
     summary: { type: 'STRING' },
     body: { type: 'STRING' },
   },
-  required: ['title', 'attendees', 'keywords', 'summary', 'body'],
+  required: ['title', 'time', 'place', 'attendees', 'agenda', 'keywords', 'summary', 'body'],
 };
 
 // 클로바노트에서 내려받은 글 파일을 읽는다(UTF-8, UTF-16, 옛 한글 인코딩).
@@ -867,7 +924,7 @@ async function makeMinutes() {
     S.view = {
       name: 'edit',
       doc: {
-        date, title: j.title, attendees: j.attendees, keywords: j.keywords || [], summary: j.summary, body: j.body, transcript: tr.text.trim(), fromText: textMode,
+        date, title: j.title, time: j.time, place: j.place, agenda: j.agenda, attendees: j.attendees, keywords: j.keywords || [], summary: j.summary, body: j.body, transcript: tr.text.trim(), fromText: textMode,
         note: (tr.missed ? `녹음 중 ${tr.missed}곳(약 5분씩)은 받아 적지 못했습니다. 녹취 전문에 시간이 표시돼 있으니 그 부분은 직접 확인해 주세요. ` : '') + (tr.truncated ? '녹음이 길어 녹취 일부가 잘렸을 수 있습니다. ' : '') + 'AI가 작성한 초안입니다. 이름과 결정 사항을 확인하고 저장해 주세요.',
       },
     };
@@ -1218,7 +1275,25 @@ function go(view) {
 }
 
 function minutesText(m) {
-  return [`${fmtDate(m.date)} ${m.title || ''}`, m.attendees && `참석: ${m.attendees}`, m.summary && `\n[요약]\n${m.summary}`, `\n${(m.body || '').replace(/^#+ /gm, '■ ')}`].filter(Boolean).join('\n');
+  let n = 0;
+  return minutesBlocks(m).map((b) => {
+    const t = b.runs.map((r) => r.t).join('');
+    if (b.type === 'h') { n = 0; return '\n' + t; }
+    if (b.type === 'p') return t;
+    return '  '.repeat(b.level) + (b.type === 'num' && !b.level ? `${++n}. ` : '- ') + t;
+  }).join('\n').trim();
+}
+
+// 휴대폰은 공유 창(→ ‘파일에 저장’)을 열고, PC는 바로 내려받는다.
+async function giveFile(file) {
+  if (/iPhone|iPad|Android/i.test(navigator.userAgent) && navigator.canShare?.({ files: [file] })) {
+    try { await navigator.share({ files: [file] }); return; } catch (e) { if (e.name === 'AbortError') return; }
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(file);
+  a.download = file.name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
 }
 
 const ACT = {
@@ -1234,7 +1309,7 @@ const ACT = {
   print() { window.print(); },
 
   'm-open'(id) { go({ name: 'detail', id }); },
-  'm-new'() { go({ name: 'edit', doc: { date: today(), keywords: [] } }); },
+  'm-new'() { go({ name: 'edit', doc: { date: today(), keywords: [], body: '## 2) 주요 협의 내용\n- **안건 제목**\n  - \n## 3) 결론 및 결정 사항\n1. \n## 4) 향후 계획 (Action Items)\n- **[담당자]** \n- **차기 회의 일정:** ' } }); },
   'm-rec'() { go({ name: 'rec' }); },
   'm-text'() { go({ name: 'rec', text: true }); },
   'm-edit'(id) { go({ name: 'edit', doc: { ...S.minutes.find((m) => m.id === id) } }); },
@@ -1248,7 +1323,10 @@ const ACT = {
       id: d.id || newId($('#f-date').value || today()),
       date: $('#f-date').value || today(),
       title: $('#f-title').value.trim(),
+      time: $('#f-time').value.trim(),
+      place: $('#f-place').value.trim(),
       attendees: $('#f-att').value.trim(),
+      agenda: $('#f-agenda').value.trim(),
       keywords: [...new Set($('#f-kw').value.split(/[,，]/).map((s) => s.trim()).filter(Boolean))],
       summary: $('#f-sum').value.trim(),
       body: $('#f-body').value.trim(),
@@ -1265,6 +1343,7 @@ const ACT = {
     if (!confirm('이 회의록을 삭제할까요? 되돌릴 수 없습니다.')) return;
     try { await removeDoc('minutes', id); go({ name: 'list' }); toast('삭제했습니다'); } catch (e) { toast('삭제 실패: ' + e.message, 5000); }
   },
+  'm-word'(id) { return giveFile(minutesDocx(S.minutes.find((m) => m.id === id))); },
   async 'm-copy'(id) {
     await navigator.clipboard.writeText(minutesText(S.minutes.find((m) => m.id === id)));
     toast('회의록을 복사했습니다');

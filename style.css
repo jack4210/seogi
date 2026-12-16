@@ -68,10 +68,20 @@ mark { background: var(--mark); color: inherit; border-radius: 2px; padding: 0 1
 .doc .meta { font-size: 14px; color: var(--sub); }
 .doc .meta b { color: var(--ink); margin-right: 6px; }
 .summary { margin: 14px 0; padding: 12px 14px; background: var(--main-soft); border-radius: 10px; font-size: 15px; white-space: pre-wrap; }
-.body h3 { font-size: 16px; margin: 20px 0 6px; padding-bottom: 4px; border-bottom: 1px solid var(--line); }
-.body p { margin: 6px 0; }
-.bul { position: relative; padding-left: 16px; margin: 4px 0; }
-.bul::before { content: "•"; position: absolute; left: 2px; color: var(--main); }
+.dochead { margin: 4px 4px 12px; }
+.dochead h2 { margin: 2px 0 8px; font-size: 22px; line-height: 1.35; }
+.wordbtn { width: 100%; margin-bottom: 14px; }
+.body { font-family: "Malgun Gothic", "맑은 고딕", "Apple SD Gothic Neo", sans-serif; font-size: 15px; line-height: 1.7; overflow-wrap: anywhere; }
+.body h3 { font-size: 15.5px; margin: 20px 0 8px; }
+.body h3:first-child { margin-top: 0; }
+.body p { margin: 8px 0; }
+.li { display: flex; gap: 8px; margin: 8px 0; }
+.li.l0 { padding-left: 8px; }
+.li.l1 { padding-left: 28px; }
+.li.l2 { padding-left: 48px; }
+.mk { flex: none; width: 12px; text-align: center; font-size: 7px; line-height: 25.5px; }
+.l1 > .mk, .l2 > .mk { font-size: 8px; }
+.num > .mk { width: auto; min-width: 16px; font-size: inherit; line-height: inherit; }
 .transcript { margin-top: 22px; border-top: 1px solid var(--line); padding-top: 12px; }
 .transcript summary { cursor: pointer; color: var(--main); font-weight: 600; }
 .pre { white-space: pre-wrap; font-size: 14px; color: #3d4945; margin-top: 10px; overflow-wrap: anywhere; }
