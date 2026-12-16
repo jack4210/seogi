@@ -1,6 +1,6 @@
 import { FIREBASE_CONFIG } from './firebase-config.js';
 
-const APP_VERSION = 9;
+const APP_VERSION = 10;
 const FB = 'https://www.gstatic.com/firebasejs/10.14.1/';
 const G = 'https://generativelanguage.googleapis.com';
 const DEFAULT_MODEL = 'gemini-flash-latest';
@@ -179,8 +179,9 @@ function minutesListHtml() {
   return `
     <div class="searchbar"><input id="q" type="search" placeholder="회의 내용 · 키워드 검색" value="${esc(S.q)}" autocomplete="off"></div>
     <div id="chips" class="chips">${chipsHtml()}</div>
-    ${canEdit() ? `<div class="row">
-      <button class="btn primary" data-act="m-rec">녹음으로 작성</button>
+    ${canEdit() ? `<div class="row wrap">
+      <button class="btn primary" data-act="m-text">클로바노트로 작성</button>
+      <button class="btn" data-act="m-rec">녹음으로 작성</button>
       <button class="btn" data-act="m-new">직접 작성</button>
     </div>` : ''}
     <div id="mlist">${resultsHtml()}</div>`;
@@ -192,7 +193,7 @@ function chipsHtml() {
 
 function resultsHtml() {
   const res = searchMinutes();
-  if (!S.minutes.length) return `<div class="empty">아직 회의록이 없습니다.${canEdit() ? '<br>녹음 파일을 올리면 자동으로 작성됩니다.' : ''}</div>`;
+  if (!S.minutes.length) return `<div class="empty">아직 회의록이 없습니다.${canEdit() ? '<br>클로바노트의 대화 내용이나 녹음 파일로 자동 작성할 수 있습니다.' : ''}</div>`;
   if (!res.length) return `<div class="empty">‘${esc(S.q)}’ 검색 결과가 없습니다.</div>`;
   let html = S.q.trim() ? `<div class="count">${res.length}건</div>` : '';
   let month = '';
@@ -267,15 +268,21 @@ function minutesEditHtml(d) {
 }
 
 function recHtml() {
+  const text = !!S.view.text;
   const hasKey = !!localStorage.getItem('seogi.gkey');
   return `
-    <h2 class="vt">녹음으로 회의록 작성</h2>
+    <h2 class="vt">${text ? '클로바노트로' : '녹음으로'} 회의록 작성</h2>
     ${hasKey ? '' : `<div class="notice">먼저 <b>설정</b>에서 Gemini API 키를 입력해 주세요.</div>`}
+    ${text ? `
+    <label>대화 내용 <small>클로바노트에서 복사해 여기에 붙여 넣으세요</small>
+      <textarea id="r-text" rows="10" placeholder="참석자 1 00:00&#10;그러면 회의 시작하겠습니다…">${esc(localStorage.getItem('seogi.draft') || '')}</textarea></label>
+    <p class="help" id="r-count"></p>
+    <label>또는 텍스트 파일(.txt) 선택<input id="r-txt" type="file"></label>` : `
     <div id="rec-box" class="recbox"></div>
     <label>또는 녹음 파일 선택<input id="r-file" type="file"${IS_ANDROID ? ' accept="audio/*"' : ''}></label>
     <p class="help">${IS_ANDROID
       ? `파일 선택 → ‘음성 녹음’을 고르면 녹음 목록이 열립니다.<br><button class="linkbtn" data-act="rec-anyfile">파일이 안 보이면 모든 파일에서 고르기</button>`
-      : '아이폰: 음성 메모에서 공유 → ‘파일에 저장’을 한 뒤, 여기서 파일 선택 → ‘파일 선택’ → ‘최근 항목’에서 고릅니다.'}</p>
+      : '아이폰: 음성 메모에서 공유 → ‘파일에 저장’을 한 뒤, 여기서 파일 선택 → ‘파일 선택’ → ‘최근 항목’에서 고릅니다.'}</p>`}
     <label>회의 날짜<input id="r-date" type="date" value="${today()}"></label>
     <label>참고 정보 <small>참석자 이름, 자주 나오는 고유명사를 적어 두면 더 정확합니다</small>
       <textarea id="r-hint" rows="3" placeholder="예: 참석 - 김○○ 목사님, 이○○ 회장, 박○○ 서기 / 겨울수련회, 새가족반">${esc(localStorage.getItem('seogi.hint') || '')}</textarea></label>
@@ -284,7 +291,7 @@ function recHtml() {
       <button class="btn" data-act="m-cancel">취소</button>
       <button class="btn primary grow" data-act="rec-start" ${hasKey ? '' : 'disabled'}>회의록 만들기</button>
     </div>
-    <p class="help">녹음은 회의록을 만드는 데만 쓰이고 앱에 따로 보관되지 않습니다. 남겨 두려면 ‘녹음 파일 보관하기’를 눌러 주세요. 1시간 분량은 몇 분 걸릴 수 있으니 화면을 켜 둔 채 기다려 주세요.</p>`;
+    <p class="help">${text ? '‘참석자 1’처럼 나오는 사람이 누구인지 참고 정보에 적어 두면(예: 참석자 1 = 김○○ 목사님) 회의록에 이름으로 들어갑니다.' : `녹음은 회의록을 만드는 데만 쓰이고 앱에 따로 보관되지 않습니다. 남겨 두려면 ‘녹음 파일 보관하기’를 눌러 주세요. 1시간 분량은 몇 분 걸릴 수 있으니 화면을 켜 둔 채 기다려 주세요.`}</p>`;
 }
 
 /* ───────── 앱에서 바로 녹음 ─────────
@@ -681,6 +688,8 @@ const MINUTES_PROMPT = (transcript, date, hint) => `아래는 ${date} 교회 청
 
 작성 규칙:
 - 녹취에 실제로 나온 내용만 씁니다. 없는 내용을 지어내지 않습니다.
+- 녹취는 음성 인식 결과라 잘못 적힌 낱말이 있을 수 있습니다. 문맥상 분명한 것만 바로잡고, 이름·날짜·금액이 불확실하면 뒤에 "(확인 필요)"를 붙입니다.
+- "참석자 1", "화자1" 같은 표시는 참고 정보나 대화 속에서 누구인지 분명할 때만 이름으로 바꿉니다.
 - title: 회의 성격이 드러나는 짧은 제목 (예: "1월 정기 임원회의")
 - attendees: 녹취에서 확인되는 참석자를 쉼표로 나열. 알 수 없으면 빈 문자열.
 - keywords: 나중에 검색할 때 쓸 핵심 키워드 5~12개 (행사명, 안건, 사람 이름, 부서, 날짜가 걸린 일 등). 짧은 명사로.
@@ -703,6 +712,22 @@ const MINUTES_SCHEMA = {
   },
   required: ['title', 'attendees', 'keywords', 'summary', 'body'],
 };
+
+// 클로바노트에서 내려받은 글 파일을 읽는다(UTF-8, UTF-16, 옛 한글 인코딩).
+async function readTextFile(file) {
+  if (!/\.(txt|md|srt|csv)$/i.test(file.name) && !/^text\//.test(file.type)) throw new Error('텍스트(.txt) 파일만 읽을 수 있습니다. 다른 형식이면 내용을 복사해 붙여 넣어 주세요');
+  const buf = await file.arrayBuffer();
+  const b = new Uint8Array(buf);
+  if (b[0] === 0xff && b[1] === 0xfe) return new TextDecoder('utf-16le').decode(buf);
+  if (b[0] === 0xfe && b[1] === 0xff) return new TextDecoder('utf-16be').decode(buf);
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(buf); } catch { return new TextDecoder('euc-kr').decode(buf); }
+}
+
+function draftChanged() {
+  const v = $('#r-text').value;
+  try { localStorage.setItem('seogi.draft', v); } catch { /* 저장 공간 부족: 화면의 글은 그대로 */ }
+  $('#r-count').textContent = v.trim() ? `${v.trim().length.toLocaleString()}자` : '';
+}
 
 // 진행 막대. 업로드는 실제 전송량으로, AI가 처리하는 동안은 진행률을 알려 주지 않으므로 걸릴 시간을 어림해 천천히 채운다.
 function progressBar(el) {
@@ -734,13 +759,16 @@ function progressBar(el) {
 
 async function makeMinutes() {
   if (REC.on) return toast('먼저 녹음을 끝내 주세요');
-  const picked = $('#r-file').files[0];
-  const files = picked ? [picked] : REC.files || [];
+  const textMode = !!$('#r-text');
+  const pasted = textMode ? $('#r-text').value.trim() : '';
+  if (textMode && pasted.length < 30) return toast('클로바노트의 대화 내용을 붙여 넣어 주세요');
+  const picked = $('#r-file')?.files[0];
+  const files = textMode ? [] : picked ? [picked] : REC.files || [];
   const date = $('#r-date').value || today();
   const hint = $('#r-hint').value.trim();
   const key = localStorage.getItem('seogi.gkey');
   const model = localStorage.getItem('seogi.gmodel') || DEFAULT_MODEL;
-  if (!files.length) return toast('녹음을 하거나 녹음 파일을 선택해 주세요');
+  if (!textMode && !files.length) return toast('녹음을 하거나 녹음 파일을 선택해 주세요');
   if (picked && !/^(audio|video)\//.test(audioMime(picked))) return toast('녹음 파일이 아닌 것 같습니다: ' + picked.name, 5000);
   if (picked && !picked.size) return toast('파일 내용이 비어 있습니다. 파일 앱에서 먼저 내려받아 주세요', 5000);
   localStorage.setItem('seogi.hint', hint);
@@ -754,7 +782,7 @@ async function makeMinutes() {
   workingModel = '';
   try {
     lock = await navigator.wakeLock?.request('screen').catch(() => null);
-    const tr = { text: '', truncated: false, missed: 0 };
+    const tr = { text: pasted, truncated: false, missed: 0 };
     const byChunks = async (file, ck, tag, err, p0, p1) => {
       step(`2/3 빈 답이 와서 녹음을 짧게 나누는 중…${tag}`);
       let chunks;
@@ -830,15 +858,16 @@ async function makeMinutes() {
         tr.missed += part.missed || 0;
       }
     }
-    step('3/3 회의록으로 정리하는 중…');
-    bar.phase(90, 100, 25);
-    const mi = await gGenRetry(key, model, [{ text: MINUTES_PROMPT(tr.text, fmtDate(date), hint) }], { maxOutputTokens: 32768, responseMimeType: 'application/json', responseSchema: MINUTES_SCHEMA }, (w) => step(`3/3 회의록으로 정리하는 중… — ${w}`));
+    const last = textMode ? '회의록으로 정리하는 중…' : '3/3 회의록으로 정리하는 중…';
+    step(last);
+    bar.phase(textMode ? 0 : 90, 100, textMode ? 20 + pasted.length / 1500 : 25);
+    const mi = await gGenRetry(key, model, [{ text: MINUTES_PROMPT(tr.text, fmtDate(date), hint) }], { maxOutputTokens: 32768, responseMimeType: 'application/json', responseSchema: MINUTES_SCHEMA }, (w) => step(`${last} — ${w}`));
     let j;
     try { j = JSON.parse(mi.text); } catch { j = { title: '', attendees: '', keywords: [], summary: '', body: mi.text }; }
     S.view = {
       name: 'edit',
       doc: {
-        date, title: j.title, attendees: j.attendees, keywords: j.keywords || [], summary: j.summary, body: j.body, transcript: tr.text.trim(),
+        date, title: j.title, attendees: j.attendees, keywords: j.keywords || [], summary: j.summary, body: j.body, transcript: tr.text.trim(), fromText: textMode,
         note: (tr.missed ? `녹음 중 ${tr.missed}곳(약 5분씩)은 받아 적지 못했습니다. 녹취 전문에 시간이 표시돼 있으니 그 부분은 직접 확인해 주세요. ` : '') + (tr.truncated ? '녹음이 길어 녹취 일부가 잘렸을 수 있습니다. ' : '') + 'AI가 작성한 초안입니다. 이름과 결정 사항을 확인하고 저장해 주세요.',
       },
     };
@@ -1161,7 +1190,7 @@ function render() {
   main.innerHTML = html;
   main.classList.toggle('wide', v.name === 'bedit');
   fitPage();
-  if (v.name === 'rec') { recUi(); recRestore(); }
+  if (v.name === 'rec') { if (v.text) draftChanged(); else { recUi(); recRestore(); } }
 }
 
 // 자료가 바뀌었을 때: 작성 중인 화면은 건드리지 않고, 검색 중이면 결과만 바꾼다.
@@ -1207,6 +1236,7 @@ const ACT = {
   'm-open'(id) { go({ name: 'detail', id }); },
   'm-new'() { go({ name: 'edit', doc: { date: today(), keywords: [] } }); },
   'm-rec'() { go({ name: 'rec' }); },
+  'm-text'() { go({ name: 'rec', text: true }); },
   'm-edit'(id) { go({ name: 'edit', doc: { ...S.minutes.find((m) => m.id === id) } }); },
   'm-cancel'() {
     const id = S.view.doc?.id;
@@ -1226,6 +1256,7 @@ const ACT = {
     };
     try {
       await saveDoc('minutes', doc);
+      if (d.fromText) localStorage.removeItem('seogi.draft');
       toast('저장했습니다');
       go({ name: 'detail', id: doc.id });
     } catch (e) { toast('저장 실패: ' + e.message, 5000); }
@@ -1367,6 +1398,8 @@ document.addEventListener('input', (e) => {
     S.q = e.target.value;
     $('#mlist').innerHTML = resultsHtml();
     $('#chips').innerHTML = chipsHtml();
+  } else if (e.target.id === 'r-text') {
+    draftChanged();
   } else if (e.target.id === 'b-date') {
     $$('.b-datetxt').forEach((el) => { el.textContent = fmtDot(e.target.value); });
   } else if (e.target.dataset?.p) {
@@ -1375,6 +1408,9 @@ document.addEventListener('input', (e) => {
 });
 document.addEventListener('change', (e) => {
   if (e.target.id === 's-import' && e.target.files[0]) importBackup(e.target.files[0]);
+  if (e.target.id === 'r-txt' && e.target.files[0]) {
+    readTextFile(e.target.files[0]).then((t) => { if ($('#r-text')) { $('#r-text').value = t; draftChanged(); toast('글을 불러왔습니다'); } }, (err) => toast(err.message, 6000));
+  }
   if (e.target.id === 'b-qrfile' && e.target.files[0]) qrPicked(e.target.files[0]).catch(() => toast('이미지를 읽지 못했습니다'));
 });
 // 출력할 때는 편집 표시(추가·삭제 단추, 빈칸 표시)를 걷어낸 모양으로 바꿨다가 되돌린다.
